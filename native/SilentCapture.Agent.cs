@@ -54,6 +54,13 @@ namespace SilentCapture
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(int a, int b, bool f);
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
+        [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax,
+            IntPtr hmodWinEventProc, WinEventProc lpfnWinEventProc, int idProcess, int idThread, uint dwFlags);
+        [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+        [DllImport("user32.dll")] public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd,
+            uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+        [DllImport("user32.dll")] public static extern bool TranslateMessage(ref MSG lpMsg);
+        [DllImport("user32.dll")] public static extern IntPtr DispatchMessage(ref MSG lpMsg);
         [DllImport("kernel32.dll")] public static extern int GetCurrentThreadId();
         [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
         [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
@@ -74,6 +81,17 @@ namespace SilentCapture
         }
 
         public delegate bool EnumProc(IntPtr h, IntPtr p);
+        public delegate void WinEventProc(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+        [StructLayout(LayoutKind.Sequential)] public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public int ptX;
+            public int ptY;
+        }
 
         // One row of the desktop snapshot used by the window-diff proof. A capture
         // run must not add a single visible top-level window; comparing these rows
@@ -468,8 +486,46 @@ namespace SilentCapture
             return 0;
         }
 
+        // Foreground changes recorded by the WinEvent hook between poll ticks.
+        // A 250 ms poll cannot see a flash that lasts 60 ms; an out-of-context
+        // EVENT_SYSTEM_FOREGROUND hook sees every activation the OS dispatches.
+        private static readonly object evtLock = new object();
+        private static readonly System.Collections.Generic.List<int[]> evtQueue = new System.Collections.Generic.List<int[]>();
+        private static Native.WinEventProc evtProc; // keep alive: GC would collect the thunk
+        private static IntPtr evtHook = IntPtr.Zero;
+
+        // EVENT_SYSTEM_FOREGROUND = 0x0003, WINEVENT_OUTOFCONTEXT = 0x0000, WINEVENT_SKIPOWNPROCESS = 0x0002
+        private static void OnForegroundEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+        {
+            if (idObject != 0) return; // only the window itself, not its children
+            int pid = Native.PidOf(hwnd);
+            lock (evtLock)
+            {
+                if (evtQueue.Count < 4000) evtQueue.Add(new int[] { (int)hwnd.ToInt64(), pid });
+            }
+        }
+
+        private static void HookLoop()
+        {
+            evtProc = new Native.WinEventProc(OnForegroundEvent);
+            evtHook = Native.SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, evtProc, 0, 0, 0x0000);
+            if (evtHook == IntPtr.Zero) return;
+            Native.MSG msg;
+            while (!volatileStop)
+            {
+                while (Native.PeekMessage(out msg, IntPtr.Zero, 0, 0, 1))
+                {
+                    Native.TranslateMessage(ref msg);
+                    Native.DispatchMessage(ref msg);
+                }
+                Thread.Sleep(5);
+            }
+            Native.UnhookWinEvent(evtHook);
+            evtHook = IntPtr.Zero;
+        }
+
         // Continuous timeline of *small* snapshot rows, one JSON object per line:
-        //   {"t":<ms>,"fgHwnd":h,"fgPid":n,"fgName":"x","fgTitle":"y","count":n}
+        //   {"t":<ms>,"fgHwnd":h,"fgPid":n,"fgName":"x","fgTitle":"y","count":n,"src":"poll|event"}
         // Deliberately no per-window payload: with ~30 windows a full row is ~5 KB and
         // fills the 4 KB pipe after one frame, deadlocking parent and child. The full
         // window set is captured once before and once after via `top`; this stream only
@@ -490,26 +546,57 @@ namespace SilentCapture
             reader.IsBackground = true;
             reader.Start();
 
+            Thread hooker = new Thread(new ThreadStart(HookLoop));
+            hooker.IsBackground = true;
+            hooker.Start();
+
             Stopwatch clock = Stopwatch.StartNew();
+            int lastPid = -1;
+            long lastHwnd = -1;
             while (!volatileStop && clock.ElapsedMilliseconds <= maxMs)
             {
+                // Drain hook events first: they carry the transients the poll misses.
+                int[][] pending;
+                lock (evtLock)
+                {
+                    pending = evtQueue.ToArray();
+                    evtQueue.Clear();
+                }
+                for (int i = 0; i < pending.Length; i++)
+                {
+                    int h = pending[i][0];
+                    int p = pending[i][1];
+                    if (h == lastHwnd && p == lastPid) continue; // same as what we already reported
+                    lastHwnd = h;
+                    lastPid = p;
+                    EmitRow(clock.ElapsedMilliseconds, (IntPtr)h, p, -1, "event");
+                }
+
                 int count = Native.SnapshotVisible().Count;
                 IntPtr fgh = Native.GetForegroundWindow();
                 int fgpid = Native.PidOf(fgh);
-                Json j = new Json();
-                j.Bool("ok", true)
-                 .Int("t", clock.ElapsedMilliseconds)
-                 .Int("fgHwnd", (long)fgh)
-                 .Int("fgPid", fgpid)
-                 .Str("fgName", Native.ProcName(fgpid))
-                 .Str("fgTitle", Native.TitleOf(fgh))
-                 .Int("count", count);
-                Console.Out.Write(j.ToString());
-                Console.Out.Write('\n');
-                Console.Out.Flush();
+                lastHwnd = (long)fgh;
+                lastPid = fgpid;
+                EmitRow(clock.ElapsedMilliseconds, fgh, fgpid, count, "poll");
                 Thread.Sleep(intervalMs);
             }
             return 0;
+        }
+
+        private static void EmitRow(long t, IntPtr fgh, int fgpid, int count, string src)
+        {
+            Json j = new Json();
+            j.Bool("ok", true)
+             .Int("t", t)
+             .Int("fgHwnd", (long)fgh)
+             .Int("fgPid", fgpid)
+             .Str("fgName", Native.ProcName(fgpid))
+             .Str("fgTitle", Native.TitleOf(fgh))
+             .Int("count", count < 0 ? 0 : count)
+             .Str("src", src);
+            Console.Out.Write(j.ToString());
+            Console.Out.Write('\n');
+            Console.Out.Flush();
         }
 
         // Set by the stdin reader thread when the parent closes the pipe.

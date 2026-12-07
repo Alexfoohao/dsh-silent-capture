@@ -201,3 +201,28 @@ test('redactForegroundSample 保留 error，读不到的原因不能丢', () => 
   assert.match(r.error, /no foreground window/)
   assert.equal(r.title, undefined)
 })
+
+test('时间线把钩子事件也算成「我方占据前台」', () => {
+  // 一个只按轮询判断的实现会漏掉这些 src=event 的瞬时命中
+  const samples = [
+    { t: 3, fgHwnd: 1, fgPid: 900, fgName: 'user-app', src: 'poll', count: 29 },
+    { t: 300, fgHwnd: 2, fgPid: 555, fgName: 'our-app', src: 'event', count: 0 },
+    { t: 800, fgHwnd: 1, fgPid: 900, fgName: 'user-app', src: 'event', count: 0 },
+    { t: 1300, fgHwnd: 1, fgPid: 900, fgName: 'user-app', src: 'poll', count: 29 },
+  ]
+  const r = judgeTimeline(samples, [555])
+  assert.equal(r.oursSeen.length, 1)
+  assert.equal(r.oursSeen[0].pid, 555)
+  assert.equal(r.oursSeen[0].events, 1, 'source must stay attached so we can say the hook caught it')
+  assert.match(r.verdict, /钩子抓到/)
+})
+
+test('没有钩子命中时，结论不虚报', () => {
+  const samples = [
+    { t: 0, fgHwnd: 1, fgPid: 900, fgName: 'user-app', src: 'poll', count: 29 },
+    { t: 300, fgHwnd: 1, fgPid: 900, fgName: 'user-app', src: 'poll', count: 29 },
+  ]
+  const r = judgeTimeline(samples, [555])
+  assert.equal(r.oursSeen.length, 0)
+  assert.doesNotMatch(r.verdict, /钩子抓到/)
+})
