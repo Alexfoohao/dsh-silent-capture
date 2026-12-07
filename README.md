@@ -270,6 +270,13 @@ silent_screenshot({
 18. **目标刚退出那一刻可能读不到前台**（`pid=0`）。此时 `attributable=false`、
     结论写「无法自证：no foreground window at sample time」，**不会被说成**
     「别人切走的」。三态而非两态：没抢 / 抢了 / 没读到，后者原样说出来。
+19. **证据 sidecar 不记机器名，只记机器名的短哈希。** 字段是 `machine`
+    （`COMPUTERNAME` 的 sha256 前 12 位），不是 `host`。这样还能判断「两次抓图是
+    不是同一台机器」，但整份贴出去也读不出机器叫什么。
+20. **`tests/load.test.mjs` 不写死任何机器路径。** 宿主校验器靠四级查找现找：
+    `DSH_TOOLS_ENTRY` 环境变量 → 按包名 import → 沿 `DSH_INSTALL_DIR` 祖先翻 →
+    从 node 往上翻 `node_modules`。都找不到就用内置等价检查兜底并打印怎么指路。
+    测试自身还有一条守卫，出现 `file:///X:/…` 或引号包起来的盘符绝对路径就报错。
 
 ## Qt 路线夹具
 
@@ -314,15 +321,15 @@ node test.mjs --only load,web       # 指定子项
 用例会起一个进程，默认跳过；要跑就设 `SC_QT_E2E=1`。
 
 
-默认六套：两套脚本式端到端（`load` / `web`）+ 四套共 47 个 `node:test` 用例，
+默认六套：两套脚本式端到端（`load` / `web`）+ 四套共 48 个 `node:test` 用例，
 **全部不打扰前台**：
 
 | 套 | 覆盖 | 打扰前台 |
 |---|---|---|
-| `load` | 模块可加载、工具可注册、schema 过宿主校验 | 否 |
+| `load` | 模块可加载、工具可注册、schema 过宿主校验、测试自身不写死本机路径 | 否 |
 | `web` (e2e) | 网页路线端到端，含证据层采样与 sidecar 落盘 | 否 |
 | `foreground` | 前台样本规整与判定：pid=0 不得说成「别人切的」，三态判定，7 个用例 | 否 |
-| `evidence` | 窗口 diff 五级判定、时间线归因（含钩子事件）、空采样不假装干净、sidecar 不落窗口标题，16 个用例 | 否 |
+| `evidence` | 窗口 diff 五级判定、时间线归因（含钩子事件）、空采样不假装干净、sidecar 不落窗口标题与机器名，17 个用例 | 否 |
 | `interactive` | 点击/输入/元素截图/仿真/懒加载，10 个用例 | 否 |
 | `qtroute` | qt.ps1 双 BOM 规矩、目录参数规范化、旧图不顶替、进程树收尾，14 个用例 | 否 |
 
@@ -376,7 +383,7 @@ scripts/interactive-fixture.mjs 交互验证页（按钮/输入/懒加载，不�
 scripts/verify-negative.mjs    反向验证，A/B 两段（不进包）
 native/SilentCapture.Agent.cs  原生助手（fg/chain/restore/windows/move/top/watch）
 native/WindowFixture.cs        反向验证用的最小可见窗口
-bin/silent-capture-agent.exe   编译产物（进包，14336 B）
+bin/silent-capture-agent.exe   编译产物（进包，16384 B）
 bin/window-fixture.exe         反向验证靶子（不进包）
 ```
 

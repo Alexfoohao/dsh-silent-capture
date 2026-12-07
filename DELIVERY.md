@@ -1,7 +1,115 @@
 # dsh-silent-capture 交付说明
 
 日期：2026-12-07
-状态：v0.1.0 已发版。v0.2.0 功能与自测完成，**未发版**，等用户明说「发版」再交「插件·发版」。
+状态：v0.1.0 已发版；v0.2.0 已发版。v0.2.1 是脱敏补丁版，自测全过，等用户明说「发版」再交「插件·发版」。
+
+## v0.2.1 脱敏补丁（七处残留）
+
+0.2.0 发布后做了第二轮外部复核，查出七处没清干净的残留。前六处是复核指出的，
+第七处是自查时发现的。
+
+### 1. `cordis.patch.yml` 注释里留着本机绝对路径
+
+第 18 行有个注释掉的示例，写的是打包那台机器上的真实路径：
+
+```yaml
+# shotsDir: <你的目录>/silent-shots
+```
+
+这一行会跟着包进到每个使用者的插件目录里。改成占位符示例。
+
+### 2. 索引里 0.1.0 指向的提交带着项目名
+
+`site/index.json` 原本把 0.1.0 的来源写成 `35c7b7e`。那个提交是历史重写之前的，
+其 `index.js` 里有一行把目标应用名当作说明写进了注释。历史重写后本地已无此对象，
+但 GitHub 上按 SHA 仍可直接访问。
+
+真正的 0.1.0 干净包是从 tag `v0.1.0` = `0b9b27a` 打出的（哈希已比对一致）。
+索引已改指 `0b9b27a`。
+
+**遗留说明**：改索引只是撤掉一个入口，`35c7b7e` 在 GitHub 上按 SHA 仍可达。
+要彻底消除只能重建仓库并更换全部下载地址，这一步等用户定。
+
+### 3. 安装副本与源码仓不一致
+
+本机安装副本缺 `scripts/interactive-fixture.mjs`，且三个开发脚本是旧版，
+带项目名与本机盘符，共 6 处。自测因此 5 通过 1 失败。
+
+已整体同步。同步后源码仓与安装副本都是 **PASS 6 / FAIL 0**。开发脚本不进包，
+对外无影响，但「本机实测通过」这个说法必须建立在同步后的副本上。
+
+### 4. 文档里的 exe 尺寸过期
+
+README 与 DELIVERY 都写 14336 B，实际（加前台事件钩子后）是 16384 B。已对齐。
+
+### 5. 证据文件记录计算机名
+
+`writeSidecar` 直接把 `process.env.COMPUTERNAME` 写进 sidecar 的 `host` 字段。
+sidecar 只落在本机，但 Bot 一旦整份贴出来就连机器名一起贴出去。
+
+改为 `machineTag()`：把机器名做 sha256 取前 12 位。既保留「能区分是不是同一台
+机器」这个用途，又读不出原名。字段名从 `host` 改成 `machine`。
+
+实证（真实 `COMPUTERNAME` 存在的前提下）：
+
+```
+COMPUTERNAME 存在: true
+sidecar 里出现机器名次数: 0
+有 host 字段: false
+machine 字段: 76c93f632976
+machineTag() 一致: true
+```
+
+### 6. 索引条目、包内文件数与文档数字的连带更新
+
+版本号 0.2.0 → 0.2.1；索引加 0.2.1 条目。
+
+### 7. `tests/load.test.mjs` 把本机 DSH 安装路径写死在公开仓库里（自查发现）
+
+原第 36 行：
+
+```js
+const { assertSupportedJsonSchema } = await import(
+  'file:///<安装目录>/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
+)
+```
+
+这行把打包那台机器的 DSH 安装目录结构跟着公开仓库一起发了出去。
+
+改成四级查找，都不写死路径：
+
+1. 环境变量 `DSH_TOOLS_ENTRY` 指到具体文件
+2. 按包名 `import('@deepseek-ai/dsh-tools')`
+3. 沿 `DSH_INSTALL_DIR` 的祖先逐层找（它指的是 `@deepseek-ai/dsh` 包本身，
+   兄弟包 `dsh-tools` 在上层 `node_modules` 里）
+4. 从 node 可执行文件逐层往上翻
+
+四条都不中就用内置等价检查兜底，并打印要怎么指路。三种情况实测：
+
+```
+A) 自动探测        → 宿主校验器  …/dsh-tools/lib/index.js        exit=0
+B) 去掉 DSH_INSTALL_DIR → 未找到，用内置等价检查兜底            exit=0
+C) 显式指到不存在路径   → 未找到，用内置等价检查兜底            exit=0
+```
+
+并加了一条守卫：测试文件自身不许出现 `file:///X:/…` 或引号包起来的盘符绝对路径
+（注释里举例不算）。反向验证过——注入一行硬编码路径后立刻报
+`tests must not hardcode a machine-specific absolute path`，还原后恢复 `exit=0`。
+
+### 自测
+
+```
+--- tests/load.test.mjs: PASS exit 0 66ms
+--- tests/e2e.test.mjs web: PASS exit 0 2068ms
+--- tests/foreground.test.mjs: PASS exit 0 101ms   （17 项）
+--- tests/evidence.test.mjs: PASS exit 0 1251ms   （17 项）
+--- tests/web-interactive.test.mjs: PASS exit 0 18391ms（10 项）
+--- tests/qt-route.test.mjs: PASS exit 0 54ms     （14 项，1 项按设计跳过）
+PASS 6
+FAIL 0
+```
+
+安装副本同步后同样 `PASS 6 / FAIL 0`。
 
 ## 本轮修掉的五个真实缺陷（2026-12-07 15:20–16:00）
 
@@ -190,7 +298,8 @@ qt 路线出图：<插件目录>\.shots\qt-*.png
 只数个数会把自己的窗口误报成打扰。所以按屏幕内外 × 是否我方五级判定。
 
 native agent 新增两个子命令：`top`（全窗口快照）、`watch <intervalMs> <maxMs>`
-（JSON-lines 时间线，只输出摘要行约 150B）。exe 从 11776 → 14336 字节。
+（JSON-lines 时间线，只输出摘要行约 150B）。exe 从 11776 → 14336 字节
+（后来加前台事件钩子后为 16384 字节，见缺陷 8）。
 
 **踩过的坑**：`watch` 初版每帧输出全窗口（32 窗约 5KB）撑爆 4KB 管道，父子死锁；
 改摘要行、全量窗口只靠前后两次 `top`。另修了重定向时中文窗口标题乱码
@@ -324,7 +433,7 @@ OK: 自检报出了「我方抢前台」
 7. **目标退出那一刻可能读不到前台**（`pid=0`）。这时 `attributable=false`、结论写
    「无法自证」，不会被说成「别人切走的」。见上面第 6 条缺陷。
 8. **`bin/silent-capture-agent.exe` 改了 C# 源码就必须重编**（`csc /target:exe /optimize+`，
-   产物 14336 B）。源码注释里也不带任何本机路径。
+   当前产物 16384 B）。源码注释里也不带任何本机路径。
 
 ## v0.1.0（已发版）
 

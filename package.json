@@ -1,6 +1,6 @@
 {
     "name":  "dsh-silent-capture",
-    "version":  "0.2.0",
+    "version":  "0.2.1",
     "description":  "Silent screenshot for DeepSeek Harness: capture truly rendered windows (headless web, Electron, Qt/native) without ever taking the user\u0027s foreground.",
     "type":  "module",
     "main":  "index.js",

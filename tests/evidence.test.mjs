@@ -8,7 +8,7 @@ import path from 'node:path'
 
 import {
   snapshotWindows, diffWindows, startWatcher, judgeTimeline, writeSidecar, evidenceReady,
-  redactForegroundSample,
+  redactForegroundSample, machineTag,
 } from '../lib/evidence.js'
 
 test('证据层在 Windows 上可用', () => {
@@ -139,6 +139,28 @@ test('sidecar 落盘内容可读回', () => {
     assert.equal(doc.tool, 'silent_screenshot')
     assert.equal(doc.n, 7)
     assert.ok(doc.generatedAt, 'sidecar must timestamp itself')
+  } finally {
+    if (existsSync(p)) rmSync(p, { force: true })
+  }
+})
+
+// sidecar 会被整份贴进聊天。机器名不是判定要用的东西，落盘就等于连带外泄。
+// 只留一个稳定短哈希：还能区分「是不是同一台机器」，但读不出原名。
+test('sidecar 不落机器名，只留稳定短哈希', () => {
+  const dir = path.resolve(import.meta.dirname, '..', '.runs')
+  const png = path.join(dir, 'machine-test.png')
+  const raw = process.env.COMPUTERNAME || process.env.HOSTNAME || ''
+  const p = writeSidecar(png, { route: 'web' })
+  try {
+    const text = readFileSync(p, 'utf8')
+    const doc = JSON.parse(text)
+    if (raw) {
+      assert.ok(!text.includes(raw), '机器名不许出现在 sidecar 里')
+    }
+    assert.ok(!('host' in doc), 'sidecar 不再写 host 字段')
+    assert.match(doc.machine, /^[0-9a-f]{12}$/, 'machine 应是 12 位小写十六进制')
+    // 同一台机器两次必须一致，否则「能不能区分机器」这个用途就没了
+    assert.equal(doc.machine, machineTag())
   } finally {
     if (existsSync(p)) rmSync(p, { force: true })
   }

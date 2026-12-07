@@ -14,5 +14,5 @@
         defaultRoute: web
 
         # 出图落盘目录。默认是插件自己的 .shots/ 子目录；
-        # 想换个地方（比如放到项目里便于翻看）就把这行放开改掉。
-        # shotsDir: <你的目录>/silent-shots
+        # 想换个地方就放开这行，写你自己机器上的绝对路径。
+        # 例：shotsDir: <你的目录>/silent-shots
