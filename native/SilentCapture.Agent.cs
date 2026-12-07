@@ -15,12 +15,16 @@
 //   windows <pid>          list that pid's top-level windows with geometry
 //   launch <json-spec>     start a process, move its window off-screen at first frame
 //   move <pid> <x> <y>     move a running pid's biggest window to (x, y)
+//   top                    snapshot of every visible top-level window (the diff baseline)
+//   watch <ms> <maxMs>     stream that snapshot as JSON lines until maxMs or stdin closes
 //
 // Exit codes: 0 ok, 2 not found / nothing to do, 3 foreground could not be restored.
 //
-// Cross-checked against the two proven implementations this plugin generalises:
-//   （早期实现）      (foreground ownership chain)
-//   （早期实现）        (SetWindowPos off-screen + restore)
+// Two practical findings this helper generalises, both field-tested before the plugin existed:
+//   - the foreground ownership chain has to be walked via ParentProcessId, 12 levels up,
+//     otherwise another application that changes the foreground looks like our own doing;
+//   - SetWindowPos can move a visible window off-screen and put it back afterwards, which
+//     is the only way to get a Qt widget to render a real frame while the user sees nothing.
 
 using System;
 using System.Collections.Generic;
@@ -45,6 +49,7 @@ namespace SilentCapture
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
         [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(int a, int b, bool f);
@@ -69,6 +74,67 @@ namespace SilentCapture
         }
 
         public delegate bool EnumProc(IntPtr h, IntPtr p);
+
+        // One row of the desktop snapshot used by the window-diff proof. A capture
+        // run must not add a single visible top-level window; comparing these rows
+        // before and after is what turns "we think we did not disturb you" into
+        // something observable.
+        public struct WinEntry
+        {
+            public IntPtr Hwnd;
+            public int Pid;
+            public string Class;
+            public string Title;
+            public int X, Y, W, H;
+            public bool Visible;
+            public bool Minimized;
+        }
+
+        public static List<WinEntry> SnapshotVisible()
+        {
+            List<WinEntry> list = new List<WinEntry>();
+            EnumWindows(delegate(IntPtr h, IntPtr p)
+            {
+                if (!IsWindow(h)) return true;
+                if (!IsWindowVisible(h)) return true;
+                RECT r = new RECT();
+                if (!GetWindowRect(h, out r)) return true;
+                WinEntry e = new WinEntry();
+                e.Hwnd = h;
+                e.Pid = PidOf(h);
+                e.Class = ClassOf(h);
+                e.Title = TitleOf(h);
+                e.X = r.Left; e.Y = r.Top;
+                e.W = r.Right - r.Left; e.H = r.Bottom - r.Top;
+                e.Visible = true;
+                e.Minimized = IsIconic(h);
+                list.Add(e);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        public static string SnapshotJson(List<WinEntry> list)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append('[');
+            for (int i = 0; i < list.Count; i++)
+            {
+                WinEntry e = list[i];
+                if (i > 0) sb.Append(',');
+                Json w = new Json();
+                w.Int("hwnd", (long)e.Hwnd)
+                 .Int("pid", e.Pid)
+                 .Str("class", e.Class)
+                 .Str("title", e.Title)
+                 .Int("x", e.X).Int("y", e.Y)
+                 .Int("width", e.W).Int("height", e.H)
+                 .Bool("minimized", e.Minimized);
+                sb.Append(w.ToString());
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
 
         public static List<IntPtr> WindowsOf(int pid)
         {
@@ -267,9 +333,18 @@ namespace SilentCapture
     {
         private static int Main(string[] rawArgs)
         {
+            // Console.Out defaults to the OEM/ANSI code page when output is redirected,
+            // which mangles any non-ASCII window title (measured: "������<brand>...").
+            // The parent reads UTF-8, so force it on the way out.
+            try
+            {
+                Console.OutputEncoding = new UTF8Encoding(false);
+            }
+            catch { /* very old consoles refuse; the ASCII fields still survive */ }
+
             List<string> args = new List<string>();
             foreach (string a in rawArgs) if (a != "--json") args.Add(a);
-            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|move> [args]"); return 2; }
+            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|move|top|watch> [args]"); return 2; }
 
             string cmd = args[0].ToLowerInvariant();
             try
@@ -280,6 +355,9 @@ namespace SilentCapture
                     case "chain": return Chain(int.Parse(args[1], CultureInfo.InvariantCulture));
                     case "restore": return Restore(long.Parse(args[1], CultureInfo.InvariantCulture));
                     case "windows": return Windows(int.Parse(args[1], CultureInfo.InvariantCulture));
+                    case "top": return Top();
+                    case "watch": return Watch(int.Parse(args[1], CultureInfo.InvariantCulture),
+                                               args.Count > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 60000);
                     case "move": return Move(int.Parse(args[1], CultureInfo.InvariantCulture),
                                              int.Parse(args[2], CultureInfo.InvariantCulture),
                                              int.Parse(args[3], CultureInfo.InvariantCulture));
@@ -371,6 +449,71 @@ namespace SilentCapture
             Emit(j);
             return count > 0 ? 0 : 2;
         }
+
+        // A single desktop snapshot: every visible top-level window plus the
+        // foreground row. This is the "before" and "after" of the window diff.
+        private static int Top()
+        {
+            List<Native.WinEntry> list = Native.SnapshotVisible();
+            IntPtr fgh = Native.GetForegroundWindow();
+            int fgpid = Native.PidOf(fgh);
+            Json j = new Json();
+            j.Bool("ok", true)
+             .Int("count", list.Count)
+             .Int("fgHwnd", (long)fgh)
+             .Int("fgPid", fgpid)
+             .Str("fgName", Native.ProcName(fgpid))
+             .Raw("windows", Native.SnapshotJson(list));
+            Emit(j);
+            return 0;
+        }
+
+        // Continuous timeline of *small* snapshot rows, one JSON object per line:
+        //   {"t":<ms>,"fgHwnd":h,"fgPid":n,"fgName":"x","fgTitle":"y","count":n}
+        // Deliberately no per-window payload: with ~30 windows a full row is ~5 KB and
+        // fills the 4 KB pipe after one frame, deadlocking parent and child. The full
+        // window set is captured once before and once after via `top`; this stream only
+        // has to prove the foreground and the visible-window count never changed mid-run.
+        private static int Watch(int intervalMs, int maxMs)
+        {
+            if (intervalMs < 50) intervalMs = 50;
+            if (intervalMs > 5000) intervalMs = 5000;
+            if (maxMs < intervalMs) maxMs = intervalMs;
+
+            volatileStop = false;
+            Thread reader = new Thread(delegate()
+            {
+                try { while (Console.In.ReadLine() != null) { } }
+                catch { }
+                volatileStop = true;
+            });
+            reader.IsBackground = true;
+            reader.Start();
+
+            Stopwatch clock = Stopwatch.StartNew();
+            while (!volatileStop && clock.ElapsedMilliseconds <= maxMs)
+            {
+                int count = Native.SnapshotVisible().Count;
+                IntPtr fgh = Native.GetForegroundWindow();
+                int fgpid = Native.PidOf(fgh);
+                Json j = new Json();
+                j.Bool("ok", true)
+                 .Int("t", clock.ElapsedMilliseconds)
+                 .Int("fgHwnd", (long)fgh)
+                 .Int("fgPid", fgpid)
+                 .Str("fgName", Native.ProcName(fgpid))
+                 .Str("fgTitle", Native.TitleOf(fgh))
+                 .Int("count", count);
+                Console.Out.Write(j.ToString());
+                Console.Out.Write('\n');
+                Console.Out.Flush();
+                Thread.Sleep(intervalMs);
+            }
+            return 0;
+        }
+
+        // Set by the stdin reader thread when the parent closes the pipe.
+        private static volatile bool volatileStop;
 
         // Move just the position (never the size), never activating. Used both to push
         // a freshly started native window off-screen and to put it back.

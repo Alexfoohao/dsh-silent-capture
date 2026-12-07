@@ -10,12 +10,37 @@
 | Electron 应用 | `show:false` 隐藏窗口 + 原生 `capturePage` | 是，不进任务栏 |
 | Qt / 原生窗口 | 照常可见启动，起窗瞬间 `SetWindowPos` 挪到屏幕外 | 是，但确实短暂存在过 |
 
-每次调用都返回**前台自检**：抓图前 `pid/进程名` → 抓图后 `pid/进程名` + 归属链 +
-是否我方抢了前台。这不是装饰，是被反向验证过的判据。
+每次调用都返回**三重叠证据**，不是一句「我没打扰你」：
+
+1. **前台自检** — 抓图前 `pid/进程名` → 抓图后 `pid/进程名` + 归属链 + 是否我方抢了前台
+2. **窗口集 diff** — 抓图前后各枚举一次全部可见顶层窗口，新增一个就是实证「屏幕上多了东西」
+3. **全程时间线** — 抓图期间每 250ms 采样一次前台，抓得住「中途抢了一下又还回去」
+
+三条证据连同 PNG 尺寸/哈希落成一份 `.evidence.json` 放在图旁边，事后可复核。
+任一指向「打扰」就以 `ok:false` 失败，不粉饰。
+
+## 三重叠证据为什么必要
+
+前两版只有两次点采样（抓图前、抓图后各读一次前台）。点采样有两个漏：
+
+| 漏 | 例子 | 点采样 | 本插件 |
+|---|---|---|---|
+| 中途抢过、抓完还回去 | 起窗瞬间抢了一下前台 | 前后一样，看着「没打扰」 | 时间线能抓到 |
+| 弹窗不做前台 | 提示框、状态条、devtools 边栏 | 前台没变，看不出 | 窗口 diff 抓到 |
+
+窗口 diff 还要**分级**：Qt 路线把窗口挪到屏幕外，它对 `IsWindowVisible` 仍是 `true`。
+只数窗口个数会把自己的窗口误报成打扰，所以按屏幕内外分，再按归属分：
+
+| 新增窗口 | 判定 | 算打扰？ |
+|---|---|---|
+| 零新增 | 干净 | 否 |
+| 全在屏幕外 + 全是我方 | 我方挪出去的 | 否 |
+| 我方在屏幕内新增 | 用户可能看到了 | **是** |
+| 屏幕外但不属于我方 | 用户看不到，来源未知 | 否，但如实标注 |
 
 ## 为什么三类要分开
 
-同一页面实测四种姿态（源自 `（早期实现）` 的成果）：
+同一页面实测四种姿态（本插件成型前的一轮 Electron 姿态对照）：
 
 | 姿态 | `capturePage` | `page.screenshot`(CDP) | 抢前台 |
 |---|---|---|---|
@@ -42,7 +67,7 @@ Qt 是例外，两条更干净的路都不成立：
 ## 前台自检怎么判
 
 不能只比「抓图前后前台是不是同一个窗口」——别的程序自己会抢前台（实测跑脚本期间
-无关应用 ↔ DS Bot 之间来回换过三次，与截图无关），那样会误报成「我们打扰了用户」。
+两个无关应用之间来回换过三次，与截图无关），那样会误报成「我们打扰了用户」。
 
 正确判据：**新的前台进程是不是我们自己起的进程树里的**，沿 `ParentProcessId` 向上追 12 层。
 
@@ -56,11 +81,11 @@ Qt 是例外，两条更干净的路都不成立：
 
 ## 安装
 
-插件装 `C:\Users\<user>\.dsh\plugins\silent-capture\`，不放安装目录
-（升级会整个替换掉安装目录）。
+插件装 `~/.dsh/plugins/silent-capture/`（Windows 下即 `C:\Users\<你>\.dsh\plugins\silent-capture\`），
+不放安装目录（升级会整个替换掉安装目录）。
 
 ```
-plugin_manager install_bundle  link:C:/Users/<user>/.dsh/plugins/silent-capture
+plugin_manager install_bundle  link:~/.dsh/plugins/silent-capture
 ```
 
 `plugin_manager` 会自动往 profile 的 `package.json` 里写两处：`dependencies` 加一条
@@ -85,6 +110,8 @@ junction 不会被带过去，反而掩盖真实失败。测试解析靠 `tests/
 
 ## 用法
 
+### 最简
+
 ```
 silent_screenshot({ route: 'web', url: 'http://127.0.0.1:5173/' })
 silent_screenshot({ route: 'electron', executablePath: '<app>.exe' })
@@ -93,7 +120,7 @@ silent_screenshot({
   route: 'qt',
   executablePath: '<qt-app>.exe',
   grabArgs: '--grab-prefix C:\\out\\shot- --grab-no-focus',
-  envPath: 'H:\\Qt\\6.8.3\\mingw_64\\bin',
+  envPath: 'C:\\Qt\\6.8.3\\mingw_64\\bin',
   registryKey: 'HKCU:\\Software\\<app>\\appearance',
 })
 ```
@@ -104,6 +131,59 @@ silent_screenshot({
 silent_screenshot_capabilities({})
 ```
 
+### 网页路线：先点一下再看（v0.2.0 新增）
+
+Bot 做界面验收最常问的不是「这页长什么样」，而是「点一下这个按钮之后长什么样」。
+`actions` 让交互在**无头渲染进程内**完成 —— 没有可见窗口，也就无从抢前台：
+
+```
+silent_screenshot({
+  route: 'web',
+  url: 'http://127.0.0.1:5173/',
+  actions: [
+    { click: '#login' },
+    { type: { selector: '#q', text: '搜索词', clear: true } },
+    { press: 'Enter' },
+    { waitForSelector: '#results .item' },
+    { scrollTo: 'bottom' },
+    { waitMs: 300 },
+  ],
+  waitForSelector: '#results .item',   // 等动作做完后应出现的元素
+  clipSelector: '#results',            // 只拍这一块
+})
+```
+
+支持的动作用一种 `{ 键: 值 }` 表达，一步一步执行，每步结果都记进 `actionsRun`：
+
+| 动作 | 写法 | 说明 |
+|---|---|---|
+| 点击 | `{ click: '#btn' }` | 走 CDP `Input.dispatchMouseEvent`，产生真实 mousePressed/Released，React/Vue 处理器会正常触发 |
+| 输入 | `{ type: { selector, text, clear } }` | 先聚焦再 `insertText`；`clear:true` 先全选覆盖；会把 `value` 读回来 |
+| 按键 | `{ press: 'Enter' }` | `keyDown` + `keyUp` |
+| 等元素 | `{ waitForSelector: '#x' }` | 等它出现且可见（非零尺寸、不是 `display:none`） |
+| 等待 | `{ waitMs: 500 }` | 给动画/请求留时间 |
+| 滚动 | `{ scrollTo: 'bottom' }` 或 `{ scrollTo: '#x' }` | 也接受数组，依次滚 |
+| 求值 | `{ evaluate: 'document.title' }` | 读页面状态回来，便于断言 |
+
+失败会指名第几步：`action 2 (click) failed: selector #x: not found`。
+
+### 网页路线：其他增强
+
+| 参数 | 作用 |
+|---|---|
+| `clipSelector` | 只拍这个元素，尺寸等于元素尺寸（比整页图更适合看细节） |
+| `waitForSelector` | 等它可见再拍；超时报错，不静默出图 |
+| `scrollToBottom` | 按 0.8 视口高分步滚一遍再回顶，触发 `IntersectionObserver` 懒加载。一次性滚到底只会加载最后一屏 |
+| `emulation.colorScheme` | `dark` / `light`，走 `Emulation.setEmulatedMedia` |
+| `emulation.locale` | 如 `zh-CN`，改 `navigator.language` |
+| `emulation.timezone` | 如 `Asia/Shanghai`，改 `Intl.DateTimeFormat().resolvedOptions().timeZone` |
+| `emulation.mobile` | 触屏 + 移动 UA + `screenOrientation`；未显式给 `userAgent` 时补 iPhone UA |
+| `emulation.userAgent` | 自定义 UA |
+| `emulation.headers` | 每个请求附带的额外 header |
+| `emulation.cookies` | 起始 cookie（`Network.setCookies`） |
+
+仿真在**导航之前**铺好：UA / header / cookie 在首帧就得生效，否则拍到的是默认环境。
+
 ## 返回
 
 ```json
@@ -111,17 +191,31 @@ silent_screenshot_capabilities({})
   "ok": true,
   "route": "web",
   "png": { "file": "...", "width": 1440, "height": 900, "bytes": 348886,
-           "sha256_16": "da932a70a89153f5", "elapsedMs": 1817 },
+           "sha256_16": "da932a70a89153f5", "elapsedMs": 1771,
+           "evidence": "...web-20261207-150829.evidence.json" },
   "foreground": {
-    "before": "Feishu(36052)", "after": "Feishu(36052)",
-    "chain": "36052 < 16740",
+    "before": "AppA(16208)", "after": "AppA(16208)",
+    "chain": "16208 < 11256 < 10956 < 1460",
     "attributable": true, "stole": false, "changedByOthers": false,
     "restored": false, "restoredBy": "not-needed",
     "conclusion": "前台没动过，没打扰使用者"
   },
+  "windows": {
+    "comparable": true, "before": 30, "after": 29,
+    "addedOnScreen": 0, "addedOffscreen": 0,
+    "verdict": "窗口集零新增（30 → 29 个可见顶层窗口）"
+  },
+  "timeline": {
+    "samples": 7, "spanMs": 1652, "oursMs": 0,
+    "verdict": "时间线 7 次采样（跨度 1652ms）内，我方进程从未占据前台"
+  },
+  "actions": [],
   "detail": "页面标题 ...\n视口 1440x900\n浏览器 chrome.exe"
 }
 ```
+
+`windows.before` 与 `after` 个数可能不同（30 → 29）而 `addedOnScreen` 仍为 0 ——
+别的窗口自己关了，不是我们干的。差异按 hwnd 集合算，不按个数算。
 
 ## 已知限制
 
@@ -148,19 +242,88 @@ silent_screenshot_capabilities({})
     （`Qt683ScreenChangeObserverWindow`）在目标退出前先自己关了。
     这不是失败：目标已经 `exit 0`，主窗口随进程消失，位置还原自然无从谈起。
     返回里会带 `备注 some windows had already closed before position restore`。
+11. **`waitForSelector` 在 `actions` 之后解析，不是之前。** 它描述的是「动作做完后
+    应该出现什么」。放在动作之前会去等一个还没被点击创建的元素，必然超时
+    （30s 后在这一点上踩过）。
+12. **移动端仿真下 `innerWidth` 可能是 980 而不是你给的宽度。** 页面没有
+    `<meta name="viewport">` 时，Chrome 按移动端规则回落到 980px 布局宽再整体缩放 ——
+    真机同样如此，不是缺陷。想要精确 390 就得页面自己声明 viewport。
+13. **`emulation.headers` 在宿主的 schema 校验器里只能写 `additionalProperties: true`。**
+    写 `{type:'string'}` 会被宿主拒绝：
+    `unsupported JSON schema: ...must be a boolean`。
+14. **`actions` 里的选择器找不到就报错，不静默跳过。** 静默跳过会让 Bot 以为
+    「点过了」，实际什么都没发生 —— 那种假成功比失败更难查。
+15. **Qt 目标不出图时插件会报错，不会给你一张旧图。** `outDir` 里如果有以前抓的
+    png，插件按「启动前基线 + 本次时间窗」两重过滤，只认本轮新产出的。
+    这条是修出来的：以前目标没出图，插件会把目录里最新的旧 png 当结果返回，
+    等于编造了一次成功抓图。
+16. **`--grab-prefix` 一类的目录参数，插件会自动补结尾分隔符。** 目标的 prefix
+    通常是字符串拼接用的，不带分隔符就会把文件名拼到**父目录**去：传
+    `...\.shots` 得到 `...\.shotsmain.png`，插件在 `.shots` 里找不到图，
+    就误报「目标没出图」。实测只补一个反斜杠就正常出图。
+    已经以分隔符结尾的不动；像文件前缀（`shot-`、`shot.png`）的也不动。
+17. **`package.json` 绝对不许带 BOM。** 宿主 JSON 解析器会报
+    `Unexpected token '\ufeff'`，插件变成 `availability:"missing"`、`rows:[]`，
+    工具从会话里静默消失（重启后必现，且错误信息完全指不到 BOM）。
+    `qt.ps1` 反过来必须带 BOM，否则 PowerShell 5.1 按 ANSI 读中文注释。
+    这两条都有测试守着。
+
+## Qt 路线夹具
+
+活项目会被它自己的改动弄坏，坏了就分不清「插件坏」还是「目标坏」。
+`scripts/fixture-qt/` 是一个不依赖任何活应用的最小 Qt 抓图程序：
+
+```
+scripts/fixture-qt/main.cpp        显示中文、渐变、色块、时间戳，用 grabToImage 出图
+scripts/fixture-qt/fixture.pro     qmake 工程
+scripts/fixture-qt/bin/qt-grab-fixture.exe   已编译好（27136 B）
+```
+
+它接受 `--grab-prefix <目录> --grab-no-focus`，与常见的 Qt 抓图参数一致。重建：
+
+```
+qmake.exe scripts/fixture-qt/fixture.pro && mingw32-make.exe
+```
+
+调它验 Qt 路线：
+
+```json
+{"route":"qt",
+ "executablePath":"<插件目录>/scripts/fixture-qt/bin/qt-grab-fixture.exe",
+ "grabArgs":"--grab-prefix <插件目录>/.shots --grab-no-focus",
+ "outDir":"<插件目录>/.shots",
+ "envPath":"C:/Qt/6.8.3/mingw_64/bin;C:/Qt/Tools/mingw1310_64/bin"}
+```
+
+**夹具必须照常可见启动。** 用 `Start-Process -WindowStyle Hidden` 起它，Qt 会认为
+窗口不可见，`grabToImage` 直接不出图并挂住 —— 与 hidden/offscreen 那条结论一致。
 
 ## 自测
 
 ```
-node test.mjs                       # 发版判据用：load + web，输出 PASS n / FAIL 0
+node test.mjs                       # 发版判据用：五套，输出 PASS n / FAIL 0
 node test.mjs --quick               # 只跑 load（不启浏览器）
-node test.mjs --with-negative       # 额外跑反向验证（会短暂抢前台后还原）
+node test.mjs --with-negative       # 额外跑反向验证（B 段会短暂抢前台后还原）
 node test.mjs --only load,web       # 指定子项
 ```
 
+`tests/qt-route.test.mjs` 里那条「目标不出图时旧 png 不被当成本轮结果」的端到端
+用例会起一个进程，默认跳过；要跑就设 `SC_QT_E2E=1`。
+
+
+默认四套共 20 个测试，**全部不打扰前台**：
+
+| 套 | 覆盖 | 打扰前台 |
+|---|---|---|
+| `load` | 模块可加载、工具可注册、schema 过宿主校验 | 否 |
+| `web` (e2e) | 网页路线端到端，含证据层 7 次采样与 sidecar 落盘 | 否 |
+| `evidence` | 窗口 diff 五级判定、时间线归因、空采样不假装干净 | 否 |
+| `interactive` | 点击/输入/元素截图/仿真/懒加载，10 个用例 | 否 |
+
 `test.mjs` 是发版流水线第 1 步的入口（`scripts/release.mjs` 只认插件根目录下的
 `/^test.*\.mjs$/`，并要求输出里有 `PASS <n>` 与 `FAIL <n>`）。它**不进发布包**：
-依赖 `tests/` 与 `scripts/fixture-server.mjs`，这些不随包分发。
+依赖 `tests/` 与 `scripts/fixture-server.mjs`、`scripts/interactive-fixture.mjs`，
+这些不随包分发。
 
 单项也能跑：
 
@@ -169,34 +332,49 @@ node tests/load.test.mjs            # 模块可加载、工具可注册、schema
 node tests/e2e.test.mjs web         # 网页路线端到端
 node tests/e2e.test.mjs electron <electron.exe> <app entry>
 node tests/e2e.test.mjs qt <qt-app.exe> "<grab args>" <cwd>
+node tests/evidence.test.mjs        # 窗口 diff + 时间线 + sidecar
+node tests/web-interactive.test.mjs # 点击/输入/元素截图/仿真/懒加载
 node tests/verify-negative.test.mjs # 反向验证：故意抢前台，自检必须报出来
 ```
 
-`tests/verify-negative.test.mjs` 是这个插件最该跑的那个测试。它证明前台自检
-不是永远输出 `stole=false` 的摆设。**它按设计会短暂抢前台**，所以默认不跑，
-必须显式 `--with-negative` —— 任何实测都不得打扰用户前台。
+### 反向验证分两段
+
+```
+node scripts/verify-negative.mjs           # A 段（默认）：窗口全程在屏幕外，零打扰
+node scripts/verify-negative.mjs --steal   # A + B 段（B 会短暂抢前台）
+```
+
+- **A 段**：起一个自家窗口程序，立刻挪到屏幕外，比对窗口集。
+  必须报出「新增 1 个窗口，属于我方」——直接反驳「diff 永远说没变」。
+  实测 `stoleForeground=false`，用户全程看不到东西。
+- **B 段**：把前台切到自家窗口，`judgeForeground` 必须报 `stole=true` 然后还原。
+
+两段都是在反驳同一种假检测：一个永远输出 `stole=false` 的自检。
+**B 段按设计会短暂抢前台**，所以默认不跑 —— 任何实测都不得打扰用户前台。
 
 ## 结构
 
 ```
-index.js                      工具注册（silent_screenshot / silent_screenshot_capabilities）
-test.mjs                      发版自测入口（不进发布包）
-lib/png.js                    PNG 头读数（零依赖，不解码像素）
-lib/foreground.js             前台观测 / 归属链 / 判定 / 还原
-lib/web.js                    无头 Chromium + 最小 CDP 客户端
-lib/electron.js               hidden 窗口 + capturePage 调度
-lib/qt.js                     Qt 路线调度（含 grabArgs 目录解析）
-scripts/electron-hook.cjs     注入 Electron 主进程的抓图 hook
-scripts/qt.ps1                Qt 挪屏外 + 三样还原（位置/注册表/前台）
-scripts/foreground.ps1        前台探针的 PowerShell 版（备份实现，不进包）
-scripts/window.ps1            窗口定位 / 挪动的 PowerShell 版（不进包）
-native/SilentCapture.Agent.cs 原生助手源码（fg/chain/restore/windows/move）
-native/WindowFixture.cs       反向验证用的最小可见窗口
-bin/silent-capture-agent.exe  前台探针编译产物（进包）
-bin/window-fixture.exe        反向验证靶子（不进包）
+index.js                       工具注册（silent_screenshot / silent_screenshot_capabilities）
+test.mjs                       发版自测入口（不进发布包）
+lib/png.js                     PNG 头读数（零依赖，不解码像素）
+lib/foreground.js              前台观测 / 归属链 / 判定 / 还原
+lib/evidence.js                窗口集 diff / 全程时间线 / 证据 sidecar（v0.2.0）
+lib/web.js                     无头 Chromium + 最小 CDP 客户端 + 交互动作层
+lib/electron.js                hidden 窗口 + capturePage 调度
+lib/qt.js                      Qt 路线调度（含 grabArgs 目录解析）
+scripts/electron-hook.cjs      注入 Electron 主进程的抓图 hook
+scripts/qt.ps1                 Qt 挪屏外 + 三样还原（位置/注册表/前台）
+scripts/fixture-server.mjs     渲染自证页（渐变/Canvas/SVG，不进包）
+scripts/interactive-fixture.mjs 交互验证页（按钮/输入/懒加载，不进包）
+scripts/verify-negative.mjs    反向验证，A/B 两段（不进包）
+native/SilentCapture.Agent.cs  原生助手（fg/chain/restore/windows/move/top/watch）
+native/WindowFixture.cs        反向验证用的最小可见窗口
+bin/silent-capture-agent.exe   编译产物（进包，14336 B）
+bin/window-fixture.exe         反向验证靶子（不进包）
 ```
 
-发布包只含运行时真正用到的 13 个文件，清单见 `package.json` 的 `files`。
+发布包只含运行时真正用到的 14 个文件，清单见 `package.json` 的 `files`。
 
 ## 许可
 

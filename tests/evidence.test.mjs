@@ -1,0 +1,144 @@
+// 证据层测试：窗口 diff、时间线、归因、sidecar。
+//
+// 这几条是「不打扰」的物证基础，必须能独立验证 —— 不依赖抓图，也不依赖宿主。
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import path from 'node:path'
+
+import {
+  snapshotWindows, diffWindows, startWatcher, judgeTimeline, writeSidecar, evidenceReady,
+} from '../lib/evidence.js'
+
+test('证据层在 Windows 上可用', () => {
+  assert.equal(evidenceReady(), true, 'native helper must be present next to the plugin')
+})
+
+test('快照返回真实窗口列表', () => {
+  const s = snapshotWindows()
+  assert.equal(s.available, true)
+  assert.ok(s.count > 0, `expected at least one visible window, got ${s.count}`)
+  assert.equal(s.windows.length, s.count, 'count must match the window array')
+  const w = s.windows[0]
+  assert.equal(typeof w.hwnd, 'number')
+  assert.equal(typeof w.class, 'string')
+  assert.ok(Number(w.hwnd) > 0)
+})
+
+test('同一时刻两次快照之间零新增', () => {
+  const a = snapshotWindows()
+  const b = snapshotWindows()
+  const d = diffWindows(a, b, { isOurs: () => false })
+  assert.equal(d.comparable, true)
+  assert.equal(d.addedOnScreen.length, 0, 'nothing visible should appear between two idle snapshots')
+})
+
+test('diff 能按 hwnd 找出新增窗口（注入式验证，不真开窗）', () => {
+  const base = {
+    available: true, count: 2, fgHwnd: 1, fgPid: 10, fgName: 'x',
+    windows: [
+      { hwnd: 1, pid: 10, class: 'A', title: '', x: 0, y: 0, width: 100, height: 100 },
+      { hwnd: 2, pid: 10, class: 'B', title: '', x: 0, y: 0, width: 100, height: 100 },
+    ],
+  }
+  // 屏幕内新增，属于我方
+  const afterOurs = {
+    ...base,
+    count: 3,
+    windows: [...base.windows, { hwnd: 3, pid: 999, class: 'Popup', title: '', x: 50, y: 50, width: 200, height: 100 }],
+  }
+  const d1 = diffWindows(base, afterOurs, { isOurs: (p) => p === 999 })
+  assert.equal(d1.addedOnScreen.length, 1)
+  assert.equal(d1.addedOnScreen[0].ours, true)
+  assert.match(d1.verdict, /我方在屏幕内新增/)
+
+  // 屏幕外新增，属于我方 —— 这正是 Qt 挪窗的已知代价，不应算成打扰
+  const afterOff = {
+    ...base,
+    count: 3,
+    windows: [...base.windows, { hwnd: 4, pid: 999, class: 'QtWin', title: '', x: -20000, y: 0, width: 900, height: 700 }],
+  }
+  const d2 = diffWindows(base, afterOff, { isOurs: (p) => p === 999 })
+  assert.equal(d2.addedOnScreen.length, 0)
+  assert.equal(d2.addedOffscreen.length, 1)
+  assert.match(d2.verdict, /屏幕外/)
+
+  // 屏幕内新增但不属于我方 —— 别的程序自己弹的
+  const d3 = diffWindows(base, afterOurs, { isOurs: () => false })
+  assert.equal(d3.addedOnScreen.length, 1)
+  assert.match(d3.verdict, /不属于我方/)
+
+  // 零新增
+  const d4 = diffWindows(base, base, { isOurs: () => false })
+  assert.equal(d4.added.length, 0)
+  assert.match(d4.verdict, /零新增/)
+})
+
+test('两次快照都不可用时 diff 如实报无法比对', () => {
+  const bad = { available: false, count: 0, windows: [], error: 'no helper' }
+  const d = diffWindows(bad, bad, {})
+  assert.equal(d.comparable, false)
+  assert.match(d.verdict, /无法比对/)
+})
+
+test('时间线能持续采样并在 stop 后收尾', async () => {
+  const w = startWatcher({ intervalMs: 150, maxMs: 5000 })
+  await new Promise((r) => setTimeout(r, 900))
+  const samples = w.stop()
+  assert.ok(samples.length >= 3, `expected >=3 samples in 900ms at 150ms interval, got ${samples.length}`)
+  for (const s of samples) {
+    assert.equal(typeof s.t, 'number')
+    assert.equal(typeof s.fgPid, 'number')
+    assert.equal(typeof s.count, 'number')
+  }
+  // t 必须单调递增
+  for (let i = 1; i < samples.length; i++) {
+    assert.ok(samples[i].t >= samples[i - 1].t, 'timeline timestamps must not go backwards')
+  }
+})
+
+test('judgeTimeline：我方没出现就说没出现', () => {
+  const samples = [
+    { t: 0, fgPid: 111, fgName: 'other', fgTitle: '', count: 5, fgHwnd: 1 },
+    { t: 200, fgPid: 111, fgName: 'other', fgTitle: '', count: 5, fgHwnd: 1 },
+    { t: 400, fgPid: 111, fgName: 'other', fgTitle: '', count: 5, fgHwnd: 1 },
+  ]
+  const r = judgeTimeline(samples, [999])
+  assert.equal(r.oursSeen.length, 0)
+  assert.equal(r.oursMs, 0)
+  assert.match(r.verdict, /从未占据前台/)
+})
+
+test('judgeTimeline：我方中途抢过就能抓到（这是点采样抓不到的场景）', () => {
+  const samples = [
+    { t: 0, fgPid: 111, fgName: 'other', fgTitle: '', count: 5, fgHwnd: 1 },
+    { t: 200, fgPid: 999, fgName: 'ours', fgTitle: '', count: 6, fgHwnd: 2 },
+    { t: 400, fgPid: 111, fgName: 'other', fgTitle: '', count: 5, fgHwnd: 1 },
+  ]
+  const r = judgeTimeline(samples, [999])
+  assert.equal(r.oursSeen.length, 1)
+  assert.equal(r.oursSeen[0].pid, 999)
+  assert.ok(r.oursMs > 0, 'time held must be reported')
+  assert.match(r.verdict, /曾占据前台/)
+})
+
+test('judgeTimeline：空采样不假装干净', () => {
+  const r = judgeTimeline([], [1])
+  assert.equal(r.samples, 0)
+  assert.match(r.verdict, /没有时间线采样/)
+})
+
+test('sidecar 落盘内容可读回', () => {
+  const dir = path.resolve(import.meta.dirname, '..', '.runs')
+  const png = path.join(dir, 'sidecar-test.png')
+  const p = writeSidecar(png, { route: 'web', disturbed: false, n: 7 })
+  try {
+    assert.ok(p.endsWith('.evidence.json'))
+    const doc = JSON.parse(readFileSync(p, 'utf8'))
+    assert.equal(doc.tool, 'silent_screenshot')
+    assert.equal(doc.n, 7)
+    assert.ok(doc.generatedAt, 'sidecar must timestamp itself')
+  } finally {
+    if (existsSync(p)) rmSync(p, { force: true })
+  }
+})

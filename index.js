@@ -27,6 +27,9 @@ import { fileURLToPath } from 'node:url'
 
 import { describePng } from './lib/png.js'
 import { readForeground, judgeForeground, agentReady } from './lib/foreground.js'
+import {
+  snapshotWindows, diffWindows, startWatcher, judgeTimeline, writeSidecar, evidenceReady,
+} from './lib/evidence.js'
 import { captureWeb, findBrowser } from './lib/web.js'
 import { captureElectron, findElectron, electronReady } from './lib/electron.js'
 import { captureQt, qtReady } from './lib/qt.js'
@@ -50,11 +53,86 @@ function stamp() {
 }
 
 /**
+ * 修正传给目标的抓图路径参数 —— 目录必须以分隔符结尾。
+ *
+ * 这是实测撞出来的真缺陷，不是洁癖：
+ *
+ *   某些 Qt 应用的 `--grab-prefix` 语义是「文件名前缀」，它直接做字符串拼接
+ *   `prefix + "main.png"`。于是传 `...\.shots` 会得到
+ *   `...\.shotsmain.png` —— 图被写到 `.shots` 的**上一级**，
+ *   文件名还长成 `.shotsmain.png` 这种谁都不认识的样子。
+ *   插件在 `.shots` 里找不到图，就报「目标没出图」，把责任推给了目标。
+ *
+ *   实测对照：同一个目标，只把参数改成 `...\.shots\` 就正常出图。
+ *   差别只在那一个反斜杠。
+ *
+ * 所以凡是指向「目录」的抓图参数，都在传给目标之前补上分隔符。
+ * 已经以分隔符结尾的不动；看起来像文件前缀（最后一段带扩展名）的也不动 ——
+ * 那种是调用方有意指定文件名模板。
+ *
+ * @param {string} grabArgs 原始参数串
+ * @returns {string} 修正后的参数串
+ */
+function normalizeGrabArgs(grabArgs) {
+  if (!grabArgs) return grabArgs
+  const dirKeys = ['--grab-prefix', '--screenshot-dir', '--out', '--output', '--save-dir']
+  const tokens = grabArgs.match(/"[^"]*"|\S+/g) ?? []
+  const out = tokens.slice()
+
+  for (let i = 0; i < out.length; i++) {
+    for (const key of dirKeys) {
+      // 形式一：--key <value>
+      if (out[i] === key && out[i + 1] !== undefined) {
+        const quoted = /^".*"$/.test(tokens[i + 1])
+        const v = ensureTrailingSep(unquote(tokens[i + 1]))
+        out[i + 1] = quoted ? `"${v}"` : v
+        break
+      }
+      // 形式二：--key=<value>
+      if (out[i].startsWith(`${key}=`)) {
+        const raw = out[i].slice(key.length + 1)
+        const quoted = /^".*"$/.test(raw)
+        const v = ensureTrailingSep(unquote(raw))
+        out[i] = `${key}=${quoted ? `"${v}"` : v}`
+        break
+      }
+    }
+  }
+  return out.join(' ')
+}
+
+function unquote(s) {
+  return /^".*"$/.test(s) ? s.slice(1, -1) : s
+}
+
+function ensureTrailingSep(p) {
+  if (!p) return p
+  if (/[\\/]$/.test(p)) return p
+
+  const last = p.split(/[\\/]/).pop() || ''
+
+  // 带「名.扩展名」形状的，视为调用方有意给的文件模板，不补。
+  // 注意点号前面必须有非点字符：`.shots` 这种隐藏目录不能被当成扩展名 ——
+  // 我们自己的 .shots 就是这种，误判会让整条修复失效（测试踩过）。
+  if (/[^\s.]\.[A-Za-z0-9]{1,5}$/.test(last)) return p
+
+  // 以 - 或 _ 结尾的也是文件名片段（如 `shot-`、`shot_`）
+  if (/[-_]$/.test(last)) return p
+
+  // Windows 程序普遍认反斜杠；正斜杠多数也认，但不必赌
+  return `${p}\\`
+}
+
+/**
  * 从目标的抓图参数里抠出「图写到哪个目录」。
  *
  * 为什么必须抠：Qt 路线依赖目标自己出图，而图往哪写由目标自己的参数决定
- * （目标应用 是 `--grab-prefix <prefix>`，实际文件是 `<prefix>main.png`）。
+ * （典型写法是 `--grab-prefix <prefix>`，实际文件是 `<prefix>main.png`）。
  * 插件如果另设一个目录去扫，就会对着空目录报「没出图」—— 实测踩过。
+ *
+ * 与 normalizeGrabArgs 的分工：那个负责**修正传给目标的参数**，
+ * 这个只负责**猜结果落在哪个目录**。因为传之前已经补成以分隔符结尾，
+ * 这里遇到以分隔符结尾的值要直接当目录用，不能再取父目录（会多退一级）。
  *
  * 支持几种常见写法，取第一个能解析出目录的：
  *   --grab-prefix <path> / --grab-prefix=<path> / --screenshot-dir / --out / --output
@@ -75,9 +153,11 @@ function qtPrefixDir(grabArgs) {
       else if (p.startsWith(`${key}=`)) raw = p.slice(key.length + 1)
       if (!raw) continue
 
-      // prefix 可能是个文件前缀而不是目录（如 `C:\out\shot-`），取其父目录
       const abs = path.resolve(raw)
-      return abs.endsWith(path.sep) ? abs : path.dirname(abs)
+      // 以分隔符结尾 → 本来就是目录
+      if (/[\\/]$/.test(raw)) return abs
+      // 否则可能是文件前缀（如 `C:\out\shot-`），取父目录
+      return path.dirname(abs)
     }
   }
   return null
@@ -147,20 +227,44 @@ function detailText(extra) {
     )
   }
   if (extra.samples !== undefined) lines.push(`前台采样 ${extra.samples} 次，目标 exit ${extra.targetExit}`)
+  if (extra.actions?.length) {
+    const shown = extra.actions.slice(0, 6).map((a) => {
+      if (a.failed) return `✗ ${a.failed}: ${a.error}`
+      const key = Object.keys(a)[0] || '?'
+      const val = a[key]
+      return `${key}=${typeof val === 'object' ? JSON.stringify(val) : val}`
+    })
+    lines.push(`动作 ${extra.actions.length} 步：${shown.join(' → ')}`)
+  }
+  if (extra.emulationApplied?.length) lines.push(`仿真 ${extra.emulationApplied.join(', ')}`)
+  if (extra.scrollInfo?.scrolled) lines.push(`懒加载滚动：页面高 ${extra.scrollInfo.height}px`)
+  if (extra.clipped) lines.push(`只拍元素 ${extra.clipped}`)
   if (extra.notes?.length) lines.push(`备注 ${extra.notes.join(' | ')}`)
   return lines.join('\n') || '(无额外细节)'
 }
 
 function summaryText(value) {
   const fg = value.foreground
-  return [
+  const win = value.windows
+  const tl = value.timeline
+  const lines = [
     `${value.route} 路线出图：${value.png.file}`,
     `${value.png.width}x${value.png.height}  ${value.png.bytes} B  sha256_16=${value.png.sha256_16}  ${value.png.elapsedMs}ms`,
     `前台自检：${fg.before} -> ${fg.after}`,
     `归属链：${fg.chain}`,
-    `结论：${fg.conclusion}`,
-    value.detail,
-  ].join('\n')
+  ]
+  if (win) {
+    lines.push(`窗口集：${win.before} → ${win.after} 个可见窗口，屏幕内新增 ${win.addedOnScreen}、屏幕外新增 ${win.addedOffscreen}`)
+    lines.push(`  ${win.verdict}`)
+  }
+  if (tl) {
+    lines.push(`时间线：${tl.samples} 次采样 / ${tl.spanMs}ms，我方占据前台 ${tl.oursMs}ms`)
+    lines.push(`  ${tl.verdict}`)
+  }
+  lines.push(`结论：${fg.conclusion}`)
+  if (value.png.evidence) lines.push(`证据：${value.png.evidence}`)
+  lines.push(value.detail)
+  return lines.join('\n')
 }
 
 const SILENT_SCREENSHOT_PARAMETERS = {
@@ -220,20 +324,106 @@ const SILENT_SCREENSHOT_PARAMETERS = {
     registryValue: { type: 'string', description: 'qt: value name under registryKey. Default "dark".' },
     timeoutMs: { type: 'integer', description: 'qt: upper bound for the target run. Default 60000.' },
     tag: { type: 'string', description: 'qt: prefix for the target\'s output file names.' },
+    actions: {
+      type: 'array',
+      description: 'web: a list of interactions to run before the screenshot, in order. Each item is '
+        + 'one object, e.g. {"click":"#submit"}, {"type":{"selector":"#q","text":"hello"}}, '
+        + '{"waitForSelector":".result"}, {"waitMs":500}, {"scrollTo":["bottom"]}, '
+        + '{"press":"Enter"}, {"evaluate":"document.title"}. Everything runs inside the headless '
+        + 'browser, so nothing touches the desktop.',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          click: { type: 'string', description: 'CSS selector to click.' },
+          type: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['selector', 'text'],
+            properties: {
+              selector: { type: 'string' },
+              text: { type: 'string' },
+              clear: { type: 'boolean', description: 'Clear the field first. Default false.' },
+            },
+          },
+          press: { type: 'string', description: 'Key name, e.g. Enter, Tab, Escape.' },
+          waitForSelector: { type: 'string', description: 'Wait until this selector exists and is visible.' },
+          waitMs: { type: 'integer', description: 'Plain sleep in ms.' },
+          scrollTo: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Scroll targets, applied in order: "bottom", "top", or a CSS selector.',
+          },
+          evaluate: { type: 'string', description: 'JS expression; its value is recorded in the result.' },
+        },
+      },
+    },
+    clipSelector: {
+      type: 'string',
+      description: 'web: capture only this element (CSS selector) instead of the viewport or whole page.',
+    },
+    waitForSelector: {
+      type: 'string',
+      description: 'web: before capturing, wait until this selector is visible. Beats guessing a waitMs.',
+    },
+    emulation: {
+      type: 'object',
+      additionalProperties: false,
+      description: 'web: page-level emulation applied before navigation.',
+      properties: {
+        colorScheme: { type: 'string', enum: ['light', 'dark'], description: 'prefers-color-scheme.' },
+        locale: { type: 'string', description: 'BCP-47 locale, e.g. zh-CN.' },
+        timezone: { type: 'string', description: 'IANA time zone, e.g. Asia/Shanghai.' },
+        mobile: { type: 'boolean', description: 'Emulate a mobile viewport (adds touch and a mobile UA).' },
+        userAgent: { type: 'string', description: 'Override the UA string.' },
+        headers: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'Extra HTTP headers sent with every request, e.g. {"X-Token":"abc"}. '
+            + 'The host schema validator only accepts additionalProperties:true for free-form maps.',
+        },
+        cookies: {
+          type: 'array',
+          description: 'Cookies to set before navigating.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['name', 'value'],
+            properties: {
+              name: { type: 'string' },
+              value: { type: 'string' },
+              domain: { type: 'string' },
+              path: { type: 'string' },
+              secure: { type: 'boolean' },
+              httpOnly: { type: 'boolean' },
+            },
+          },
+        },
+      },
+    },
+    scrollToBottom: {
+      type: 'boolean',
+      description: 'web: scroll through the whole page first so lazy content loads, then capture. '
+        + 'Useful with fullPage on infinite-scroll pages.',
+    },
+    watchIntervalMs: {
+      type: 'integer',
+      description: 'Evidence timeline sampling interval in ms. Default 250; 0 disables the timeline.',
+    },
   },
 }
 
 const SILENT_SCREENSHOT_OUTPUT = {
   type: 'object',
   additionalProperties: false,
-  required: ['ok', 'route', 'png', 'foreground', 'detail'],
+  required: ['ok', 'route', 'png', 'foreground', 'windows', 'timeline', 'actions', 'detail'],
   properties: {
     ok: { type: 'boolean' },
     route: { type: 'string' },
     png: {
       type: 'object',
       additionalProperties: false,
-      required: ['file', 'width', 'height', 'bytes', 'sha256_16', 'elapsedMs'],
+      required: ['file', 'width', 'height', 'bytes', 'sha256_16', 'elapsedMs', 'evidence'],
       properties: {
         file: { type: 'string' },
         width: { type: 'integer' },
@@ -241,6 +431,7 @@ const SILENT_SCREENSHOT_OUTPUT = {
         bytes: { type: 'integer' },
         sha256_16: { type: 'string' },
         elapsedMs: { type: 'integer' },
+        evidence: { type: 'string', description: 'Path of the JSON evidence sidecar written next to the PNG.' },
       },
     },
     foreground: {
@@ -261,6 +452,35 @@ const SILENT_SCREENSHOT_OUTPUT = {
         restoredBy: { type: 'string' },
         conclusion: { type: 'string' },
       },
+    },
+    windows: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['comparable', 'before', 'after', 'addedOnScreen', 'addedOffscreen', 'verdict'],
+      properties: {
+        comparable: { type: 'boolean' },
+        before: { type: 'integer', description: 'Visible top-level windows before the capture.' },
+        after: { type: 'integer', description: 'Visible top-level windows after the capture.' },
+        addedOnScreen: { type: 'integer', description: 'New visible windows inside the screen.' },
+        addedOffscreen: { type: 'integer', description: 'New windows that are off-screen, e.g. a Qt window moved aside.' },
+        verdict: { type: 'string' },
+      },
+    },
+    timeline: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['samples', 'spanMs', 'oursMs', 'verdict'],
+      properties: {
+        samples: { type: 'integer' },
+        spanMs: { type: 'integer' },
+        oursMs: { type: 'integer', description: 'Rough ms during which our own process held the foreground.' },
+        verdict: { type: 'string' },
+      },
+    },
+    actions: {
+      type: 'array',
+      description: 'What each interaction step actually did, in order. Empty when no actions were sent.',
+      items: { type: 'object', additionalProperties: true },
     },
     detail: { type: 'string', description: 'Route-specific facts as readable text.' },
   },
@@ -319,93 +539,123 @@ export function apply(ctx, config = {}) {
       const before = readForeground()
       const ourPids = [process.pid]
 
+      // 证据层：抓图前拍一次全窗口快照 + 起一个全程时间线采样器。
+      // 两者都在抓图之外只读，不会自己产生窗口或抢前台。
+      const winBefore = snapshotWindows()
+      const watcher = startWatcher({ intervalMs: args.watchIntervalMs ?? 250 })
+      const watchStarted = Date.now()
+
       let shot
-      if (route === 'web') {
-        const t0 = Date.now()
-        const res = await captureWeb({
-          url: args.url,
-          width: args.width ?? 1440,
-          height: args.height ?? 900,
-          waitMs: args.waitMs ?? 800,
-          fullPage: Boolean(args.fullPage),
-          deviceScaleFactor: args.deviceScaleFactor ?? 1,
-          browserPath: args.browserPath,
-        })
-        shot = {
-          buffer: res.buffer,
-          ms: Date.now() - t0,
-          extra: {
-            page: { title: res.page.title, viewport: `${res.page.w}x${res.page.h}` },
-            browser: res.browser,
-            notes: res.logs?.length ? res.logs.slice(0, 5) : [],
-          },
+      try {
+        if (route === 'web') {
+          const t0 = Date.now()
+          const res = await captureWeb({
+            url: args.url,
+            width: args.width ?? 1440,
+            height: args.height ?? 900,
+            waitMs: args.waitMs ?? 800,
+            fullPage: Boolean(args.fullPage),
+            deviceScaleFactor: args.deviceScaleFactor ?? 1,
+            browserPath: args.browserPath,
+            actions: args.actions,
+            clipSelector: args.clipSelector,
+            waitForSelector: args.waitForSelector,
+            emulation: args.emulation,
+            scrollToBottom: args.scrollToBottom,
+          })
+          shot = {
+            buffer: res.buffer,
+            ms: Date.now() - t0,
+            extra: {
+              page: { title: res.page.title, viewport: `${res.page.w}x${res.page.h}` },
+              browser: res.browser,
+              notes: res.logs?.length ? res.logs.slice(0, 5) : [],
+              actions: res.actionsRun,
+            },
+          }
+        } else if (route === 'electron') {
+          const exe = args.executablePath || findElectron()
+          if (!exe) {
+            throw new Error(
+              'no electron executable: pass executablePath (the app .exe or electron.exe), '
+              + 'or set DSH_SILENT_CAPTURE_ELECTRON',
+            )
+          }
+          const t0 = Date.now()
+          const res = await captureElectron({
+            executablePath: exe,
+            appArgs: args.appArgs ?? [],
+            cwd: args.cwd,
+            waitMs: args.waitMs ?? 20000,
+          })
+          shot = {
+            buffer: res.buffer,
+            ms: Date.now() - t0,
+            extra: {
+              page: { title: res.title, url: res.url },
+              window: res.windowState,
+              electron: res.electron,
+              executable: path.basename(exe),
+            },
+          }
+        } else if (route === 'qt') {
+          // 出图目录不能想当然：目标自己的抓图参数已经指定了图往哪写，
+          // 插件再另设一个目录就会对着空目录找图。
+          //
+          // 更要紧的一步是先规范化参数：目标的 prefix 是字符串拼接用的，
+          // 目录不带结尾分隔符就会把文件名拼到父目录去（实测踩过，
+          // 图被写成 `.shotsmain.png` 落在 .shots 的上一级）。
+          const grabArgs = normalizeGrabArgs(args.grabArgs)
+          const prefixDir = qtPrefixDir(grabArgs)
+          const outDir = args.outDir || prefixDir || path.join(shotsDir, `qt-${stamp()}`)
+          const t0 = Date.now()
+          const res = await captureQt({
+            executablePath: args.executablePath,
+            grabArgs,
+            outDir,
+            tag: args.tag || 'shot',
+            workDir: args.cwd,
+            envPath: args.envPath,
+            registryKey: args.registryKey,
+            registryValue: args.registryValue || 'dark',
+            timeoutMs: args.timeoutMs ?? 60000,
+          })
+          if (!res.images || res.images.length === 0) {
+            throw new Error(
+              `qt route produced no image (target exit ${res.exitCode})${res.stderr ? `\n${res.stderr}` : ''}`,
+            )
+          }
+          const latest = res.images.reduce((a, b) => ((b.mtimeMs || 0) >= (a.mtimeMs || 0) ? b : a))
+          shot = {
+            buffer: readFileSync(latest.file),
+            ms: Date.now() - t0,
+            extra: {
+              window: { moved: res.moved, restoredMove: res.restoredMove },
+              registry: res.registry,
+              targetExit: res.exitCode,
+              samples: res.samples,
+              notes: res.notes ?? [],
+            },
+          }
+        } else {
+          throw new Error(`unknown route: ${route}`)
         }
-      } else if (route === 'electron') {
-        const exe = args.executablePath || findElectron()
-        if (!exe) {
-          throw new Error(
-            'no electron executable: pass executablePath (the app .exe or electron.exe), '
-            + 'or set DSH_SILENT_CAPTURE_ELECTRON',
-          )
-        }
-        const t0 = Date.now()
-        const res = await captureElectron({
-          executablePath: exe,
-          appArgs: args.appArgs ?? [],
-          cwd: args.cwd,
-          waitMs: args.waitMs ?? 20000,
-        })
-        shot = {
-          buffer: res.buffer,
-          ms: Date.now() - t0,
-          extra: {
-            page: { title: res.title, url: res.url },
-            window: res.windowState,
-            electron: res.electron,
-            executable: path.basename(exe),
-          },
-        }
-      } else if (route === 'qt') {
-        // 出图目录不能想当然：目标自己的抓图参数已经指定了图往哪写，
-        // 插件再另设一个目录就会对着空目录找图。
-        const prefixDir = qtPrefixDir(args.grabArgs)
-        const outDir = args.outDir || prefixDir || path.join(shotsDir, `qt-${stamp()}`)
-        const t0 = Date.now()
-        const res = await captureQt({
-          executablePath: args.executablePath,
-          grabArgs: args.grabArgs,
-          outDir,
-          tag: args.tag || 'shot',
-          workDir: args.cwd,
-          envPath: args.envPath,
-          registryKey: args.registryKey,
-          registryValue: args.registryValue || 'dark',
-          timeoutMs: args.timeoutMs ?? 60000,
-        })
-        if (!res.images || res.images.length === 0) {
-          throw new Error(
-            `qt route produced no image (target exit ${res.exitCode})${res.stderr ? `\n${res.stderr}` : ''}`,
-          )
-        }
-        const latest = res.images.reduce((a, b) => ((b.mtimeMs || 0) >= (a.mtimeMs || 0) ? b : a))
-        shot = {
-          buffer: readFileSync(latest.file),
-          ms: Date.now() - t0,
-          extra: {
-            window: { moved: res.moved, restoredMove: res.restoredMove },
-            registry: res.registry,
-            targetExit: res.exitCode,
-            samples: res.samples,
-            notes: res.notes ?? [],
-          },
-        }
-      } else {
-        throw new Error(`unknown route: ${route}`)
+      } finally {
+        // 无论成功失败，时间线必须收尾，否则会留下常驻子进程
+        watcher.stop()
       }
 
       const after = readForeground()
       const verdict = judgeForeground(before, after, ourPids)
       const fg = foregroundReport(before, after, verdict, ourPids)
+
+      // 窗口集 diff：抓图后再拍一次，比对可见顶层窗口有没有多出用户看得见的东西
+      const winAfter = snapshotWindows()
+      const winDiff = diffWindows(winBefore, winAfter, {
+        isOurs: (pid) => pid > 0 && ourPids.includes(pid),
+      })
+      const timeline = judgeTimeline(watcher.samples, ourPids)
+      const watchMs = Date.now() - watchStarted
 
       const outPath = args.out
         ? path.resolve(args.out)
@@ -414,10 +664,30 @@ export function apply(ctx, config = {}) {
       writeFileSync(outPath, shot.buffer)
 
       const png = describePng(shot.buffer, outPath)
+
+      // 综合判定：三种证据里任何一条指向「打扰」，都不算干净
+      const disturbed = (verdict.stole && !verdict.restored)
+        || winDiff.addedOnScreen.some((w) => w.ours)
+        || timeline.oursSeen.length > 0
+      const evidencePath = writeSidecar(outPath, {
+        route,
+        png: { ...png, elapsedMs: shot.ms },
+        foreground: { before, after, verdict, ourPids },
+        windows: {
+          before: { count: winBefore.count, available: winBefore.available },
+          after: { count: winAfter.count, available: winAfter.available },
+          added: winDiff.added,
+          removed: winDiff.removed,
+          verdict: winDiff.verdict,
+        },
+        timeline: { intervalMs: args.watchIntervalMs ?? 250, watchMs, ...timeline },
+        disturbed,
+      })
+
       const value = {
         ok: true,
         route,
-        png: { ...png, elapsedMs: shot.ms },
+        png: { ...png, elapsedMs: shot.ms, evidence: evidencePath },
         foreground: {
           before: fg.before,
           after: fg.after,
@@ -429,6 +699,23 @@ export function apply(ctx, config = {}) {
           restoredBy: fg.restoredBy,
           conclusion: fg.conclusion,
         },
+        windows: {
+          comparable: winDiff.comparable,
+          before: winBefore.count,
+          after: winAfter.count,
+          addedOnScreen: winDiff.addedOnScreen.length,
+          addedOffscreen: winDiff.addedOffscreen.length,
+          verdict: winDiff.verdict,
+        },
+        timeline: {
+          samples: timeline.samples,
+          spanMs: timeline.spanMs,
+          oursMs: timeline.oursMs,
+          verdict: timeline.verdict,
+        },
+        // 交互结果放在结构化字段里：Bot 需要知道「点了几下、每步返回了什么」，
+        // 而不只是看一段人话。没有走 web 路线时给空数组，字段永远存在。
+        actions: Array.isArray(shot.extra?.actions) ? shot.extra.actions : [],
         detail: detailText(shot.extra),
       }
 

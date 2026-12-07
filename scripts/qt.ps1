@@ -113,7 +113,7 @@ function Write-Log([string]$m) { [Console]::Error.WriteLine("  $m") }
 # 找目标进程里所有面积够的窗口。
 #
 # 注意：不能只挪「最大的那一个」。实测 Qt 应用会同时有几个同尺寸的顶层窗口
-# （目标应用 的 Qt683ScreenChangeObserverWindow 与主窗一样是 1920x1025），
+# （Qt 的辅助顶层窗与主窗一样是 1920x1025），
 # 只挪一个会挪错 —— 主窗还在屏幕里露着，出图虽然成功但确实盖住了用户。
 # 所以把所有够大的顶层窗口全挪走，主窗必然在内。
 function Find-TargetWindows([int[]]$pids) {
@@ -210,6 +210,14 @@ if (-not $WorkDir) { $WorkDir = Split-Path -Parent $Exe }
 $before = @(Get-Process -ErrorAction SilentlyContinue |
   Where-Object { $_.ProcessName -eq [System.IO.Path]::GetFileNameWithoutExtension($Exe) } |
   Select-Object -ExpandProperty Id)
+
+# 出图目录里可能本来就有别的 png（上一次抓的图、别的工具的图）。
+# 必须在启动前记下基线，跑完只认「本轮的」——否则目标一个图都没出时，
+# 这里会把目录里最旧的旧图当成结果交出去，等于凭空编造一次抓图。
+$baseline = @{}
+foreach ($f in (Get-ChildItem -Path $Out -Filter '*.png' -File -ErrorAction SilentlyContinue)) {
+  $baseline[$f.FullName] = $f.LastWriteTimeUtc.Ticks
+}
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $Exe
@@ -317,9 +325,17 @@ $fgName1 = ''
 try { $fgName1 = (Get-Process -Id $fgPid1 -ErrorAction SilentlyContinue).ProcessName } catch {}
 $result.fgAfter = [pscustomobject]@{ hwnd = [long]$fgHwnd1; pid = $fgPid1; name = $fgName1 }
 
-# 3) 收图
+# 3) 收图 —— 只认本轮新产出或本轮被改写的文件。
+#    判断依据：文件名不在基线里，或修改时间比基线新。
+#    目标这次一个图都没出时，images 必须为空、ok=false、exit 2，
+#    绝不能拿目录里的旧图顶替。
 $imgs = @(Get-ChildItem -Path $Out -Filter "*$GrabPattern" -ErrorAction SilentlyContinue |
-  Where-Object { $_.Extension -eq '.png' } | Sort-Object LastWriteTime)
+  Where-Object { $_.Extension -eq '.png' } |
+  Where-Object {
+    $k = $_.FullName
+    if (-not $baseline.ContainsKey($k)) { $true }
+    else { $_.LastWriteTimeUtc.Ticks -gt $baseline[$k] }
+  } | Sort-Object LastWriteTime)
 $result.images = @($imgs | ForEach-Object {
     [pscustomobject]@{ file = $_.FullName; bytes = $_.Length; name = $_.Name }
   })

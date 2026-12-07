@@ -9,9 +9,12 @@ const HERE = import.meta.dirname
 const outDir = path.resolve(HERE, '..', '.runs')
 mkdirSync(outDir, { recursive: true })
 
-// electron.exe 优先取环境变量，其次用工作台里那份已知可用的
+// electron.exe 只从环境变量取，脚本里不留任何具体机器路径
 const exe = process.env.DSH_SILENT_CAPTURE_ELECTRON
-  || 'H:\\工作台\\工作台项目\\node_modules\\electron\\dist\\electron.exe'
+if (!exe) {
+  console.error('set DSH_SILENT_CAPTURE_ELECTRON=<path to electron.exe>')
+  process.exit(2)
+}
 const appEntry = path.join(HERE, 'fixture-electron', 'main.cjs')
 
 console.log(`electron  : ${exe}`)

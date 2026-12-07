@@ -1,9 +1,16 @@
-// Qt 路线实跑：目标应用 客户端自带抓图参数 → 挪屏外 → 出图 → 三样都还原。
+// Qt 路线实跑：目标应用自带抓图参数 → 挪屏外 → 出图 → 三样都还原。
+// 目标路径用环境变量给，脚本里不留任何具体项目路径。
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
 import { captureQt } from '../lib/qt.js'
 import { describePng } from '../lib/png.js'
 import { readForeground, judgeForeground, describeNode } from '../lib/foreground.js'
+
+const exe = process.env.DSH_SILENT_CAPTURE_QT_EXE
+if (!exe) {
+  console.error('set DSH_SILENT_CAPTURE_QT_EXE=<qt app exe> (optional: DSH_SILENT_CAPTURE_QT_CWD / QT_ENV_PATH / QT_REG_KEY)')
+  process.exit(2)
+}
 
 const outDir = path.join(process.env.TEMP, 'sc-qt-module-' + Date.now())
 
@@ -11,13 +18,13 @@ const fgBefore = readForeground()
 console.log(`foreground: before = ${describeNode(fgBefore)}`)
 
 const res = await captureQt({
-  executablePath: 'H:\\<drive>\\目标应用\\build\\client-release\\target-app-client.exe',
-  grabArgs: `--conversation-preview --state idle --grab-prefix ${outDir}\\qt- --grab-no-focus`,
-  workDir: 'H:\\<drive>\\目标应用',
+  executablePath: exe,
+  grabArgs: `${process.env.QT_GRAB_ARGS || '--grab-no-focus'} --grab-prefix ${outDir}\\qt-`,
+  workDir: process.env.DSH_SILENT_CAPTURE_QT_CWD,
   outDir,
   tag: 'qt',
-  envPath: 'H:\\Qt\\6.8.3\\mingw_64\\bin;H:\\Qt\\Tools\\mingw1310_64\\bin',
-  registryKey: 'HKCU:\\Software\\目标应用\\目标应用\\appearance',
+  envPath: process.env.QT_ENV_PATH,
+  registryKey: process.env.QT_REG_KEY,
   registryValue: 'dark',
   timeoutMs: 60000,
 })

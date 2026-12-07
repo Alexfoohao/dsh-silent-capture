@@ -7,9 +7,11 @@
  *     good = exit===0 && failSum===0 && 出现过 FAIL 字样
  * 所以这里做两件事：跑真测试、把结果按那个格式报出来。
  *
- * 默认只跑**完全不碰前台**两项：
- *   tests/load.test.mjs        模块可加载、工具可注册、schema 过宿主校验
- *   tests/e2e.test.mjs web     网页路线端到端（无头浏览器，一个窗口都不开）
+ * 默认只跑**完全不碰前台**四项：
+ *   tests/load.test.mjs             模块可加载、工具可注册、schema 过宿主校验
+ *   tests/e2e.test.mjs web          网页路线端到端（无头浏览器，一个窗口都不开）
+ *   tests/evidence.test.mjs         窗口集 diff、时间线归因、sidecar
+ *   tests/web-interactive.test.mjs  点击/输入/元素截图/仿真/懒加载（同样无头）
  *
  * 反向验证（tests/verify-negative.test.mjs）默认**不跑**：它按设计要故意抢一次
  * 前台来证明自检不是摆设。全队硬规矩是任何实测都不得打扰用户前台，所以它必须
@@ -49,6 +51,24 @@ const SUITES = [
     label: 'tests/e2e.test.mjs web',
     argv: [path.join(ROOT, 'tests', 'e2e.test.mjs'), 'web'],
     // 无头浏览器：不开窗、不抢前台
+  },
+  {
+    name: 'evidence',
+    label: 'tests/evidence.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'evidence.test.mjs')],
+    // 只读桌面窗口集与时间线，不产生窗口
+  },
+  {
+    name: 'interactive',
+    label: 'tests/web-interactive.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'web-interactive.test.mjs')],
+    // 交互全在无头渲染进程内完成
+  },
+  {
+    name: 'qtroute',
+    label: 'tests/qt-route.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'qt-route.test.mjs')],
+    // 只读文件与源码做断言，不起任何进程
   },
   {
     name: 'negative',

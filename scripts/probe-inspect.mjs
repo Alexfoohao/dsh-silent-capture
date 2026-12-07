@@ -2,7 +2,11 @@
 // 不启动任何 fixture 应用，直接对 electron 的默认空应用执行。
 import { spawn } from 'node:child_process'
 
-const EXE = 'H:\\工作台\\工作台项目\\node_modules\\electron\\dist\\electron.exe'
+const EXE = process.env.DSH_SILENT_CAPTURE_ELECTRON
+if (!EXE) {
+  console.error('set DSH_SILENT_CAPTURE_ELECTRON=<path to electron.exe>')
+  process.exit(2)
+}
 
 const env = { ...process.env }
 delete env.ELECTRON_RUN_AS_NODE // 有这个变量 electron.exe 会退化成普通 node

@@ -1,4 +1,4 @@
-﻿# 前台观测与还原 —— 静默抓取的「自证没打扰」探针。
+# 前台观测与还原 —— 静默抓取的「自证没打扰」探针。
 #
 # 为什么单独一个脚本：这件事只能用 Win32 API 做（GetForegroundWindow 只能从
 # 本机窗口站读），而且要抓图前后各读一次。放成独立脚本，任何语言都能调，出问题
@@ -20,7 +20,7 @@
 #      服务（WMI 被停的机器上照样能跑）。
 #
 #   2. 还原前台必须 AttachThreadInput + SetForegroundWindow。后台进程直接
-#      SetForegroundWindow 会被 Windows 前台锁静默拒绝 —— 目标应用 grab-offscreen
+#      SetForegroundWindow 会被 Windows 前台锁静默拒绝 —— 参考实现里踩过这个坑，
 #      里已经踩过这个坑，照它的 ForceForeground 写法走。
 
 param(

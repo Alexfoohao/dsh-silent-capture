@@ -2,6 +2,7 @@
 // 这跟 Bot 调工具走的是同一条代码路径（含 defineTool 的参数校验与结果渲染）。
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
 import { startFixture } from '../scripts/fixture-server.mjs'
 
 const pluginRoot = path.resolve(import.meta.dirname, '..')
@@ -43,8 +44,8 @@ if (route === 'web') {
     executablePath: process.argv[3],
     grabArgs: process.argv[4],
     cwd: process.argv[5],
-    envPath: 'H:\\Qt\\6.8.3\\mingw_64\\bin;H:\\Qt\\Tools\\mingw1310_64\\bin',
-    registryKey: 'HKCU:\\Software\\目标应用\\目标应用\\appearance',
+    envPath: process.env.QT_ENV_PATH,
+    registryKey: process.env.QT_REG_KEY,
     timeoutMs: 60000,
   }
 }
@@ -71,13 +72,27 @@ console.log(`\n--- presentation ---`)
 console.log(JSON.stringify(shot.presentResult(args, value)))
 
 // 用 defineTool 的 renderer 反证 schema 合规：字段都填上了
-const need = ['ok', 'route', 'png', 'foreground', 'detail']
+const need = ['ok', 'route', 'png', 'foreground', 'windows', 'timeline', 'actions', 'detail']
 for (const k of need) if (value[k] === undefined) throw new Error(`output missing ${k}`)
-for (const k of ['file', 'width', 'height', 'bytes', 'sha256_16', 'elapsedMs']) {
+for (const k of ['file', 'width', 'height', 'bytes', 'sha256_16', 'elapsedMs', 'evidence']) {
   if (value.png[k] === undefined) throw new Error(`png missing ${k}`)
 }
 for (const k of ['before', 'after', 'chain', 'attributable', 'stole', 'changedByOthers', 'restored', 'restoredBy', 'conclusion']) {
   if (value.foreground[k] === undefined) throw new Error(`foreground missing ${k}`)
 }
-console.log(`\nOK —— ${route} 路线全字段齐备，总耗时 ${Date.now() - t0}ms`)
+for (const k of ['comparable', 'before', 'after', 'addedOnScreen', 'addedOffscreen', 'verdict']) {
+  if (value.windows[k] === undefined) throw new Error(`windows missing ${k}`)
+}
+for (const k of ['samples', 'spanMs', 'oursMs', 'verdict']) {
+  if (value.timeline[k] === undefined) throw new Error(`timeline missing ${k}`)
+}
+
+// 证据层真的在跑：时间线必须采到样，sidecar 必须真的落盘
+if (!(value.timeline.samples > 0)) throw new Error('timeline captured no samples — evidence layer is not running')
+if (!existsSync(value.png.evidence)) throw new Error(`evidence sidecar missing at ${value.png.evidence}`)
+const sidecar = JSON.parse(readFileSync(value.png.evidence, 'utf8'))
+if (sidecar.disturbed !== false) throw new Error(`sidecar says disturbed=${sidecar.disturbed}, expected false`)
+if (!Array.isArray(sidecar.windows?.added)) throw new Error('sidecar must record the window diff')
+
+console.log(`\nOK —— ${route} 路线全字段齐备（含证据层 ${value.timeline.samples} 次采样、sidecar 已落盘），总耗时 ${Date.now() - t0}ms`)
 if (fixture) await fixture.close()

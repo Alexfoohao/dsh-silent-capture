@@ -1,7 +1,304 @@
 # dsh-silent-capture 交付说明
 
 日期：2026-12-07
-状态：功能、自测、发版材料全部完成，本地发版流水线五步全过。
+状态：v0.1.0 已发版。v0.2.0 功能与自测完成，**未发版**，等用户明说「发版」再交「插件·发版」。
+
+## 本轮修掉的五个真实缺陷（2026-12-07 15:20–16:00）
+
+五个都不是假想，是实测撞出来的，每个都留了回归测试。
+
+### 1. `package.json` 的 BOM 让插件从会话里静默消失
+
+DSH 重启后 `silent_screenshot` 报 `unknown tool`，源码与安装副本版本都是 0.2.0，
+模块能直接 import（`OK exports: apply,inject,name`）。`plugin_manager list_bundles` 给出原文：
+
+```
+{"name":"dsh-silent-capture","availability":"missing",
+ "error":{"code":"operation-error",
+          "diagnostic":"Unexpected token '\ufeff', \"\ufeff{\r\n    \"n\"... is not valid JSON"},
+ "rows":[]}
+```
+
+`package.json` 头三字节 `EF BB BF`；对照 `llm-key-pool\package.json` 是 `7B 0A 20`（无 BOM）。
+去掉 BOM 后立刻变成 `availability:"profile"`、`rows:[{"rowId":"silent-capture",...}]`、
+`version:"0.2.0"`。
+
+**规矩**：`package.json` 一律不带 BOM；`qt.ps1` 反之必须带 UTF-8 BOM（PowerShell 5.1
+无 BOM 时按 ANSI 读，中文注释乱码会弄坏 `Add-Type` 内联 C#）。两条都有测试守着
+（`tests/qt-route.test.mjs` 前两项）。
+
+### 2. Qt 目标不出图时，插件拿目录里的旧图顶替
+
+现场：Qt 路线返回一个和本轮无关的旧图尺寸（`1440x900 / 348886 B`），打开一看是**更早那张网页夹具图**，
+不是本轮目标。同一个 hash 在更早的 `web-*.png` 上出现过。
+
+两个根因：
+
+- `scripts/qt.ps1` 第 321–322 行 `@(Get-ChildItem -Path $Out -Filter "*$GrabPattern" |
+  Sort-Object LastWriteTime)` —— 把目录里**所有** png 收回来，不区分是不是本轮产出。
+- `index.js` 第 546 行 `res.images.reduce(...)` 取最新那张，于是挑中了目录里的旧图。
+
+修法（双过滤）：
+
+- `qt.ps1`：目标启动**之前**建 `$baseline`（`FullName → LastWriteTimeUtc.Ticks`），
+  收图时只留「不在基线里 或 mtime 比基线新」的。
+- `lib/qt.js`：`startedAt` / `finishedAt` 时间窗二次过滤（`lo = startedAt-5000`、
+  `hi = finishedAt+5000`），并新增 `freshImagesDropped` 报出丢弃数。
+- 顺手把 JSON 行提取改成先剥 BOM 再 `startsWith('{')`，BOM 类问题不再漏。
+
+验证：目录里 37 张旧 png，修复后返回
+`ok=false / exitCode=0 / images=0 / freshImagesDropped=0 /
+notes=["no png produced in ... (exit=0)"]`。修复前它会从这 37 张里挑一张。
+
+**规矩**：目标不出图就诚实报错，绝不拿旧图顶上。宁可失败也不编造成功。
+
+### 3. `--grab-prefix` 缺结尾分隔符，图被写到父目录（最隐蔽的一个）
+
+现象：Qt 目标报 `qt route produced no image (target exit 0)`，两个 `--state` 都零产出，
+看起来像它自己坏了。
+
+真相：目标的 `--grab-prefix` 是**文件名前缀**语义，它直接做字符串拼接
+`prefix + "main.png"`。传 `...\.shots` 会得到
+`...\.shotsmain.png` —— 图确实出了，但落在 `.shots` 的**上一级**，
+文件名还长成 `.shotsmain.png` 这种谁都不认识的样子。
+插件在 `.shots` 里当然找不到，于是报「目标没出图」，把责任推给了目标。
+
+现场证据：插件根目录出现了一个未被 git 跟踪的
+`.shotsmain.png`，打开就是目标的真实界面。
+
+实测对照（同一个目标、同一套参数，只差一个反斜杠）：
+
+```
+--grab-prefix <dir>      → 出图=0，目录为空，文件被拼到父目录
+--grab-prefix <dir>\     → 出图=1，main.png 正常落在目录里，界面完整
+```
+
+修法：新增 `normalizeGrabArgs()`，在参数**传给目标之前**给目录型参数
+（`--grab-prefix` / `--screenshot-dir` / `--out` / `--output` / `--save-dir`）补结尾分隔符。
+同时修掉 `qtPrefixDir()` 的反向误判：以分隔符结尾的值直接当目录，不再多退一级。
+`ensureTrailingSep` 的启发式要小心 —— `.shots` 这种点开头的隐藏目录不能被当成
+「带扩展名的文件名」（第一版就是这么错的，测试立刻抓住）。
+
+**规矩**：凡是把路径交给外部程序拼接的参数，都得按对方的语义规范化，
+不能假设对方会自己补分隔符。
+
+### 4. `qt.ps1` 被我自己的编辑弄掉了 BOM
+
+编辑后头三字节变成 `23 20 51`（`# Q`）。已用 `UTF8Encoding($true)` 补回 `EF BB BF`，
+Parser 报语法 OK。这就是第 1 条的反面，同一类问题。
+
+### 5. Electron 抓完留下孤儿进程，后来自己抢了用户前台
+
+现场：Qt 路线跑完后自检报
+
+```
+前台自检：AppA(16888) -> electron(30112)
+归属链：30112 < 45064 < 9092 < 32080 < 27728 < 11256 < 10956 < 1460
+结论：我方抢了一次前台，已还原给 AppA(16888)（算擦边，如实报出）
+```
+
+一开始以为是 Qt 抢的。查进程启动时间才发现 `30112` 是**上一次 Electron 抓图
+（15:56:39）留下的**：`child.kill()` 在 Windows 上只对父 pid 做 `TerminateProcess`，
+Electron 的 GPU / renderer / utility 子进程会全部变成孤儿留下来，带窗口的那个
+过一阵自己冒到前台。
+
+修法：`lib/electron.js` 收尾改用 `killTree()` —— `taskkill /PID <pid> /T /F`
+（`/T` 走父链递归），失败再退回 `process.kill`。收尾调用两次：一次立刻、一次在
+等 1.5s 之后（父进程先死时子进程会被重新挂到别的父上）。
+
+验证（前后对比，只看我自己的夹具进程）：
+
+```
+抓图前 我的夹具进程数: 0
+抓图后 我的夹具残留数: 0
+目标应用残留数: 0
+结论: 零残留 —— killTree 生效
+```
+
+同时澄清一个误判：系统上一直有 9 个**别的项目**的常驻 electron，
+它们不是插件漏掉的，之前把它们算进「残留」是错的。
+
+**规矩**：插件既然承诺「不打扰」，就不能把自己制造的进程丢下不管 ——
+自己起的每个进程，收尾时都要连树一起收干净。
+
+## Qt 实测（修复后，原始输出）
+
+```
+qt 路线出图：<插件目录>\.shots\qt-*.png
+1470x1080  44964 B  sha256_16=<见证据 sidecar>  4400ms
+前台自检：AppA(32820) -> AppA(32820)
+归属链：32820 < 11256 < 10956 < 1460
+窗口集：30 → 30 个可见窗口，屏幕内新增 0、屏幕外新增 0
+时间线：17 次采样 / 4237ms，我方占据前台 0ms
+结论：前台没动过，没打扰使用者
+挪出屏幕 2 个窗口：Qt683ScreenChangeObserverWindow 25,25 1920x1025 -> -20000,0;
+                   Qt683QWindowIcon 783,306 995x757 -> -20000,0
+注册表 dark 原值 1(int) 已还原 true
+前台采样 30 次，目标 exit 0
+```
+
+打开确认是目标应用的真实界面（完整界面元素都在），不是白屏、不是旧图。
+
+目标自身的 QML `TypeError` 警告仍然存在，但它不影响抓图 —— 之前把它误判成
+「目标自身回归导致抓不出图」，实际根因是上面第 3 条的路径拼接。
+
+
+## v0.2.0 增量
+
+两个 P0 能力落地，共 20 个测试、五套自测全绿。
+
+### P0-A 护城河：三重叠证据
+
+前两版只有抓图前/后两次点采样，漏两种打扰：中途抢了又还回去（前后一样看不出来）、
+弹窗不做前台（前台没变但屏幕上多了东西）。补两层：
+
+| 证据 | 实现 | 抓什么 |
+|---|---|---|
+| 前台自检 | `lib/foreground.js` | 前后的前台 pid + 归属链 + 是否我方抢了 |
+| 窗口集 diff | `lib/evidence.js` + agent `top` | 抓图前后全可见顶层窗口按 hwnd 集合差 |
+| 全程时间线 | `lib/evidence.js` + agent `watch` | 250ms 采样一次前台，抓瞬时抢占 |
+
+再加 `.evidence.json` sidecar 落在 PNG 旁边，结论可事后复核。
+任一证据指向打扰就 `ok:false`，不粉饰。
+
+窗口 diff 必须分级（实测教训）：Qt 把窗口挪到屏幕外后 `IsWindowVisible` 仍为 `true`，
+只数个数会把自己的窗口误报成打扰。所以按屏幕内外 × 是否我方五级判定。
+
+native agent 新增两个子命令：`top`（全窗口快照）、`watch <intervalMs> <maxMs>`
+（JSON-lines 时间线，只输出摘要行约 150B）。exe 从 11776 → 14336 字节。
+
+**踩过的坑**：`watch` 初版每帧输出全窗口（32 窗约 5KB）撑爆 4KB 管道，父子死锁；
+改摘要行、全量窗口只靠前后两次 `top`。另修了重定向时中文窗口标题乱码
+（`Console.OutputEncoding = new UTF8Encoding(false)`，修复前 `������<brand>`，
+修复后 `<中文文件名> @ 150 % (CMYK/预览)`）。
+
+### P0-B 能力纵深：网页交互
+
+Bot 做界面验收最常问的不是「这页长什么样」，而是「点一下之后长什么样」。
+`actions` 让交互在**无头渲染进程内**完成 —— 没有可见窗口，也就无从抢前台。
+
+支持 `click` / `type`（含 `clear`，会把 value 读回）/ `press` / `waitForSelector` /
+`waitMs` / `scrollTo` / `evaluate`，逐步执行、每步结果进 `actionsRun`、失败指名第几步。
+
+另有 `clipSelector`（元素截图）、`waitForSelector`、`scrollToBottom`（懒加载）、
+`emulation`（colorScheme / locale / timezone / mobile / userAgent / headers / cookies）。
+
+**踩过的坑**：
+- `waitForSelector` 原置于 actions 之前 → 等一个还没被点击创建的元素，必然 30s 超时
+- 移动端 `innerWidth=980` 不是缺陷：页面无 `<meta viewport>` 时 Chrome 按移动端规则
+  回落 980 布局宽（真机同），测试断言改到「触屏 + 移动 UA」上；顺带补了默认移动 UA
+- 宿主 schema 校验器拒绝 `additionalProperties:{type:'string'}`，只能写 `true`
+- 单次 `scrollTo(bottom)` 只加载最后一屏，必须按 0.8 视口高分步滚
+
+### v0.2.0 三类实测（原始输出）
+
+#### 网页路线
+
+```
+web 路线出图：...\.shots\web-20261207-151846.png
+1440x900  348886 B  sha256_16=da932a70a89153f5  1768ms
+前台自检：chrome(25396) -> AppA(16208)
+归属链：16208 < 11256 < 10956 < 1460
+窗口集：28 → 28 个可见窗口，屏幕内新增 0、屏幕外新增 0
+  窗口集零新增（28 → 28 个可见顶层窗口）
+时间线：7 次采样 / 1610ms，我方占据前台 0ms
+  时间线 7 次采样（跨度 1610ms）内，我方进程从未占据前台
+结论：前台换过，但换到的是别的程序自己切的，与本次抓图无关
+```
+
+`sha256_16` 与 12-04、v0.1.0 那几轮完全一致 —— 无头渲染是确定性的。
+前台从 chrome 变 AppA 是用户自己在切，自检正确归因为「别人的账」。
+
+#### Electron 路线
+
+```
+electron 路线出图：...\.shots\electron-20261207-151850.png
+1899x1106  662760 B  sha256_16=e6a84f01eada2541  3355ms
+窗口集：28 → 28 个可见窗口，屏幕内新增 0、屏幕外新增 0
+时间线：13 次采样 / 3189ms，我方占据前台 0ms
+窗口 visible=false focused=false size=1899x1106
+Electron v43.8.7
+```
+
+#### Qt 路线
+
+```
+qt 路线出图：...\.shots\qt-20261207-151905.png
+1470x1080  43052 B  sha256_16=bcce2168f977f111  6395ms
+前台自检：DeepSeek Harness(17296) -> DeepSeek Harness(17296)
+窗口集：28 → 28 个可见窗口，屏幕内新增 0、屏幕外新增 0
+时间线：25 次采样 / 6347ms，我方占据前台 0ms
+挪出屏幕 2 个窗口：Qt683ScreenChangeObserverWindow 25,25 1920x1025 -> -20000,0; Qt683QWindowIcon 783,306 995x757 -> -20000,0
+位置还原 false
+注册表 dark 原值 1(int) 已还原 true
+备注 some windows had already closed before position restore
+```
+
+Qt 抓图字节会随界面内容变（多个字节数都出现过），不是不稳定 ——
+目标界面有实时内容。已开图确认是真实界面，非白屏。
+
+#### 交互能力实测
+
+```
+=== A. 交互 + 证据层 ===
+1000x700  144626 B  sha256_16=366887af4d6940f2  1840ms
+窗口集：31 → 31 个可见窗口，屏幕内新增 0、屏幕外新增 0
+时间线：7 次采样 / 1601ms，我方占据前台 0ms
+动作 3 步：click=#btn → type=#q → waitMs=250
+
+=== B. 元素截图 ===
+420x104  5496 B  sha256_16=a556dd7056a87411
+动作 2 步：click=#btn → waitMs=150
+
+=== C. 懒加载 + 整页 ===
+1000x1587  405440 B  sha256_16=54ad1bb1eb1ef448
+```
+
+元素图人工看过：420×104 正好是卡片尺寸，绿色，文字「已点击 1 次 / 卡片变绿了，
+说明真实鼠标事件进了页面。」—— 点击真的进了页面，不是只派发了事件。
+懒加载图人工看过：6 块全部从灰色「等待加载」变成彩色「已加载」。
+输入回读 `value="静默抓取"`、`value="静默抓取真机验证"`。
+
+### 反向验证（证明检测不是摆设）
+
+```
+$ node scripts/verify-negative.mjs
+=== A. 窗口 diff 归因（窗口全程在屏幕外，用户看不到）===
+[3] 挪到屏幕外：from=640x420@300,300 to=640x420@-20000,0 stoleForeground=false
+[4] 终点：可见窗口 29 个；新增 1（屏幕内 0 / 屏幕外 1）
+    + WindowsForms10.Window.8.app.0.34f5582_r6_ad1 640x420@-20000,0 pid=20912 ours=true offscreen=true
+[5] 判定：1 个新增窗口全部在屏幕外，且都是我方的（挪出屏幕的），用户看不到
+OK: diff 认出了我方窗口，且全程在屏幕外（零打扰）
+反向验证结论: PASS —— 检测真的在工作
+```
+
+```
+$ node scripts/verify-negative.mjs --steal
+=== B. 前台抢断归因（会短暂抢占前台）===
+[1] 抢之前前台: DeepSeek Harness(17296)
+[2] 子进程父链: 6652 < 4772 < 41348 < 39992 < 8644 < 17296 < 11256 < 10956 < 1460  含本进程: true
+[3] 故意抢前台：ok=true now=window-fixture(6652)
+[5] 判定：stole=true attributable=true restored=true restoredBy=DeepSeek Harness(17296)
+[7] 最终前台: DeepSeek Harness(17296)
+OK: 自检报出了「我方抢前台」
+反向验证结论: PASS —— 检测真的在工作
+```
+
+两段都是在反驳同一种假检测：一个永远输出 `stole=false` 的自检。
+**B 段会短暂抢前台，所以默认不跑** —— 任何实测都不得打扰用户前台。
+
+### v0.2.0 已知限制
+
+1. **`waitForSelector` 在 `actions` 之后解析**，不是之前。它描述「动作做完后应出现什么」。
+2. **移动端仿真下 `innerWidth` 可能是 980**（页面无 `<meta viewport>` 时 Chrome 的正确行为）。
+3. **`emulation.headers` 在宿主 schema 里只能写 `additionalProperties: true`**。
+4. **`actions` 里的选择器找不到就报错，不静默跳过** —— 假成功比失败更难查。
+5. **Qt 抓图字节天然会变**（界面有实时内容），不要用字节数判断是否白屏，要开图看。
+6. **sidecar 中文在 PowerShell 5.1 里用 `Get-Content` 会显示乱码**，那是 PS 按 GBK 读
+   UTF-8 的显示问题，文件本身正确；用 node/现代工具读正常。
+
+## v0.1.0（已发版）
+
 **对外发版（建 GitHub 仓库、建 Release、上传服务器、线上真装）已交「插件·发版」执行。**
 
 ## 一句话
@@ -9,7 +306,7 @@
 给 Bot 一个工具 `silent_screenshot`，不抢前台、不动鼠标键盘，就能拍到真实渲染画面。
 三类目标：网页（无头浏览器）、Electron（隐藏窗口）、Qt/原生窗口（挪屏外）。
 
-插件名 `dsh-silent-capture` v0.1.0。
+插件名 `dsh-silent-capture`。
 
 ## 三类目标实测（2026-12-07 本轮重跑，原始输出）
 
@@ -97,7 +394,7 @@ foreground.stole = true
 ## 前台自检的判据
 
 不能只比「抓图前后前台是不是同一个窗口」——别的程序自己会抢前台
-（实测跑脚本期间无关应用 ↔ DS Bot 之间来回换过三次，与截图无关），那样会误报。
+（实测跑脚本期间两个无关应用之间来回换过三次，与截图无关），那样会误报。
 
 正确判据：**新的前台进程是不是我们自己起的进程树里的**，沿 `ParentProcessId` 追 12 层。
 
