@@ -196,8 +196,8 @@ node scripts/release.mjs --plugin silent-capture --publish --no-upload --install
 
 ```
 [1/5 自测]  OK  test.mjs  PASS 2  FAIL 0  exit 0  1886ms
-[2/5 打包]  OK  tgz dsh-silent-capture-0.1.0.tgz  37,423 字节  sha256 dd58836e5a37…
-            OK  包内 13 个文件与提交 b3210f9 逐字节一致
+[2/5 打包]  OK  tgz dsh-silent-capture-0.1.0.tgz  37,857 字节  sha256 7221e3e34b83…
+            OK  包内 13 个文件与提交 04b56f5 逐字节一致
             OK  包内 CRLF 0 处
 [3/5 索引]  OK  已写入 site/index.json（1 个版本）
             OK  官方校验器 OK
@@ -210,9 +210,9 @@ node scripts/release.mjs --plugin silent-capture --publish --no-upload --install
 结论：五步全过
 ```
 
-包：`dsh-silent-capture-0.1.0.tgz` 37,423 字节
-sha256：`dd58836e5a3735703bb60a7c27056e98031fb564a8fcfcf8adbf5d772d70db24`
-提交：`b3210f937bf4347a48dbee0156205465ca742e24`
+包：`dsh-silent-capture-0.1.0.tgz` 37,857 字节
+sha256：`7221e3e34b8374184bae23c6e19c2d2a885e3d466ade76bdad67ed4af4eb8b83`
+提交：`04b56f59bf126a81f7f2cac7ff46d8f22fdc7148`
 
 包内 13 个文件（运行时真正用到的，不含测试与开发脚本）：
 
@@ -237,7 +237,7 @@ node scripts/verify-discover.mjs site/index.json dsh-silent-capture
 
 ```
 [3] parseMarketIndex   OK   plugins=2
-[4] compatible   dsh-silent-capture@0.1.0 -> git+https://github.com/Alexfoohao/dsh-silent-capture.git#b3210f9…
+[4] compatible   dsh-silent-capture@0.1.0 -> git+https://github.com/Alexfoohao/dsh-silent-capture.git#04b56f5…
 [5] OK   查询 "静默抓取"     1 条  dsh-silent-capture
 [5] OK   查询 "抓图"         1 条  dsh-silent-capture
 [5] OK   查询 "截图"         1 条  dsh-silent-capture
@@ -256,7 +256,7 @@ node scripts/verify-discover.mjs site/index.json dsh-silent-capture
 ## 交给发版（已完成的部分 vs 剩下的）
 
 已就位：
-- `site/index.json` 条目（`metadata.category: tools`、14 keywords、commit 指向 `b3210f9`）
+- `site/index.json` 条目（`metadata.category: tools`、14 keywords、commit 指向 `04b56f5`）
 - `site/latest/` 与 `site/packages/` 的 tgz + `.sha256` 边车
 - `site-content.mjs` 条目、`site/icons/silent-capture.svg`、`site/shots/silent-capture/*.png` 三张真实抓图
 - `node scripts/site.mjs --check` 四页全部「一致」
