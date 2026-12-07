@@ -20,8 +20,7 @@
     "bin/silent-capture-agent.exe",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE",
-    "test.mjs"
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22"
