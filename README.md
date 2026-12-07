@@ -152,6 +152,19 @@ silent_screenshot_capabilities({})
 ## 自测
 
 ```
+node test.mjs                       # 发版判据用：load + web，输出 PASS n / FAIL 0
+node test.mjs --quick               # 只跑 load（不启浏览器）
+node test.mjs --with-negative       # 额外跑反向验证（会短暂抢前台后还原）
+node test.mjs --only load,web       # 指定子项
+```
+
+`test.mjs` 是发版流水线第 1 步的入口（`scripts/release.mjs` 只认插件根目录下的
+`/^test.*\.mjs$/`，并要求输出里有 `PASS <n>` 与 `FAIL <n>`）。它**不进发布包**：
+依赖 `tests/` 与 `scripts/fixture-server.mjs`，这些不随包分发。
+
+单项也能跑：
+
+```
 node tests/load.test.mjs            # 模块可加载、工具可注册、schema 无 $ref
 node tests/e2e.test.mjs web         # 网页路线端到端
 node tests/e2e.test.mjs electron <electron.exe> <app entry>
@@ -160,12 +173,14 @@ node tests/verify-negative.test.mjs # 反向验证：故意抢前台，自检必
 ```
 
 `tests/verify-negative.test.mjs` 是这个插件最该跑的那个测试。它证明前台自检
-不是永远输出 `stole=false` 的摆设。
+不是永远输出 `stole=false` 的摆设。**它按设计会短暂抢前台**，所以默认不跑，
+必须显式 `--with-negative` —— 任何实测都不得打扰用户前台。
 
 ## 结构
 
 ```
 index.js                      工具注册（silent_screenshot / silent_screenshot_capabilities）
+test.mjs                      发版自测入口（不进发布包）
 lib/png.js                    PNG 头读数（零依赖，不解码像素）
 lib/foreground.js             前台观测 / 归属链 / 判定 / 还原
 lib/web.js                    无头 Chromium + 最小 CDP 客户端
@@ -173,12 +188,15 @@ lib/electron.js               hidden 窗口 + capturePage 调度
 lib/qt.js                     Qt 路线调度（含 grabArgs 目录解析）
 scripts/electron-hook.cjs     注入 Electron 主进程的抓图 hook
 scripts/qt.ps1                Qt 挪屏外 + 三样还原（位置/注册表/前台）
-scripts/foreground.ps1        前台探针的 PowerShell 版（备份实现）
-scripts/window.ps1            窗口定位 / 挪动的 PowerShell 版
+scripts/foreground.ps1        前台探针的 PowerShell 版（备份实现，不进包）
+scripts/window.ps1            窗口定位 / 挪动的 PowerShell 版（不进包）
 native/SilentCapture.Agent.cs 原生助手源码（fg/chain/restore/windows/move）
 native/WindowFixture.cs       反向验证用的最小可见窗口
-bin/                          编译产物
+bin/silent-capture-agent.exe  前台探针编译产物（进包）
+bin/window-fixture.exe        反向验证靶子（不进包）
 ```
+
+发布包只含运行时真正用到的 13 个文件，清单见 `package.json` 的 `files`。
 
 ## 许可
 
