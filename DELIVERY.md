@@ -194,8 +194,8 @@ native agent 新增两个子命令：`top`（全窗口快照）、`watch <interv
 
 **踩过的坑**：`watch` 初版每帧输出全窗口（32 窗约 5KB）撑爆 4KB 管道，父子死锁；
 改摘要行、全量窗口只靠前后两次 `top`。另修了重定向时中文窗口标题乱码
-（`Console.OutputEncoding = new UTF8Encoding(false)`，修复前 `������<brand>`，
-修复后 `<中文文件名> @ 150 % (CMYK/预览)`）。
+（`Console.OutputEncoding = new UTF8Encoding(false)`；修复前中文全变成 `???`，
+修复后能正确输出 `<中文文件名> @ <缩放> % (<模式>)`）。
 
 ### P0-B 能力纵深：网页交互
 
