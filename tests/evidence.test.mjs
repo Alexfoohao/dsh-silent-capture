@@ -8,6 +8,7 @@ import path from 'node:path'
 
 import {
   snapshotWindows, diffWindows, startWatcher, judgeTimeline, writeSidecar, evidenceReady,
+  redactForegroundSample,
 } from '../lib/evidence.js'
 
 test('证据层在 Windows 上可用', () => {
@@ -141,4 +142,62 @@ test('sidecar 落盘内容可读回', () => {
   } finally {
     if (existsSync(p)) rmSync(p, { force: true })
   }
+})
+
+// sidecar 落在 PNG 旁边，会被别人翻到。窗口标题里常是用户的文件名、文档名、
+// 私信内容 —— 判定只用 hwnd / pid / 几何 / 是否我方，一个都用不到标题。
+// 所以标题不许落地，只留长度。
+test('sidecar 不落窗口标题（只留长度）', () => {
+  const base = {
+    available: true, count: 1, fgHwnd: 1, fgPid: 10, fgName: 'x',
+    windows: [{ hwnd: 1, pid: 10, class: 'A', title: '', x: 0, y: 0, width: 100, height: 100 }],
+  }
+  const after = {
+    available: true, count: 2, fgHwnd: 9, fgPid: 90, fgName: 'y',
+    windows: [
+      ...base.windows,
+      { hwnd: 9, pid: 90, class: 'Secret', title: '季度预算表-最终版.xlsx', x: 0, y: 0, width: 800, height: 600 },
+    ],
+  }
+  const d = diffWindows(base, after, { isOurs: () => false })
+  const added = d.addedOnScreen.find((w) => w.hwnd === 9)
+  assert.ok(added, 'the new window must be in the annotated list')
+  assert.equal(added.title, undefined, 'window titles must not be written to the sidecar')
+  assert.equal(added.titleLength, '季度预算表-最终版.xlsx'.length, 'only the length survives')
+})
+
+test('judgeTimeline 不把标题带进结论', () => {
+  const samples = [
+    { t: 0, fgPid: 111, fgName: 'other', fgTitle: '私信：合同草稿', count: 5, fgHwnd: 1 },
+    { t: 200, fgPid: 111, fgName: 'other', fgTitle: '私信：合同草稿', count: 5, fgHwnd: 1 },
+  ]
+  const r = judgeTimeline(samples, [999])
+  assert.equal(r.distinctForeground[0].title, undefined, 'timeline entries must not carry titles')
+  assert.doesNotMatch(JSON.stringify(r), /合同草稿/, 'no title text may leak into the verdict payload')
+})
+
+// 真机上撞到过：sidecar 里赫然写着 "title": "<客户文档名>.psb"。
+// 前台标题是用户正在编辑的文件名，判定一个字段都用不到它。
+test('redactForegroundSample 丢掉标题、留下判定要用的字段', () => {
+  const raw = {
+    available: true, hwnd: 133620, pid: 17688, name: 'AppA',
+    title: '季度预算-最终版.xlsx @ 88%', chain: [17688, 11256, 1460],
+  }
+  const r = redactForegroundSample(raw)
+  assert.equal(r.title, undefined, 'title must not survive redaction')
+  assert.equal(r.pid, 17688)
+  assert.equal(r.hwnd, 133620)
+  assert.equal(r.name, 'AppA')
+  assert.deepEqual(r.chain, [17688, 11256, 1460])
+  assert.equal(r.available, true)
+  assert.doesNotMatch(JSON.stringify(r), /季度预算/, 'no title text may reach the sidecar')
+})
+
+test('redactForegroundSample 保留 error，读不到的原因不能丢', () => {
+  const r = redactForegroundSample({
+    available: false, hwnd: 0, pid: 0, name: '', title: '', chain: [],
+    error: 'no foreground window at sample time (pid 0)',
+  })
+  assert.match(r.error, /no foreground window/)
+  assert.equal(r.title, undefined)
 })

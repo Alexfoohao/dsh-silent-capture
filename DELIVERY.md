@@ -121,6 +121,31 @@ Electron 的 GPU / renderer / utility 子进程会全部变成孤儿留下来，
 **规矩**：插件既然承诺「不打扰」，就不能把自己制造的进程丢下不管 ——
 自己起的每个进程，收尾时都要连树一起收干净。
 
+### 6. 读不到前台时，自检把「无法自证」说成了「与我无关」
+
+发版前最后一遍复验撞到的。Qt 目标 `exit 0` 之后屏幕上已经没有前台窗口，
+原生助手仍回 `ok:true`，但 `hwnd` / `pid` 都是 0。插件把 `after` 当成
+「读到了 pid 为 0 的另一个程序」，于是判定 `changedByOthers=true`，结论写成：
+
+```
+前台自检：Photoshop(17688) -> ?(0)
+归属链：(空)
+结论：前台换过，但换到的是别的程序自己切的，与本次抓图无关
+```
+
+这与预设正好相反：这一刻其实是**读不到**，必须报「无法自证」。
+把「无法自证」粉饰成「与我无关」，等于替自己开了一张没做过的免责证明。
+
+修法：把原生助手的应答统一走 `normalizeForegroundSample()`，`pid=0` 直接判为
+`available:false` + `error: no foreground window at sample time (pid 0)`，
+判定层据此走 `attributable=false` 分支。`describeNode` 也不再渲染出 `?(0)`。
+组装逻辑同时从 `index.js` 挪进 `lib/foreground.js` 的 `foregroundReport()`，
+让它能被纯函数测试钉住 —— 新增 `tests/foreground.test.mjs` 7 项，
+其中「pid=0 不得变成 changedByOthers」是这条的直接回归。
+
+**规矩**：三态，不是两态。「没抢」和「抢了」之外还有「没读到」，
+后者必须原样说出来，不能并进任何一个看起来干净的结论。
+
 ## Qt 实测（修复后，原始输出）
 
 ```
@@ -296,6 +321,10 @@ OK: 自检报出了「我方抢前台」
 5. **Qt 抓图字节天然会变**（界面有实时内容），不要用字节数判断是否白屏，要开图看。
 6. **sidecar 中文在 PowerShell 5.1 里用 `Get-Content` 会显示乱码**，那是 PS 按 GBK 读
    UTF-8 的显示问题，文件本身正确；用 node/现代工具读正常。
+7. **目标退出那一刻可能读不到前台**（`pid=0`）。这时 `attributable=false`、结论写
+   「无法自证」，不会被说成「别人切走的」。见上面第 6 条缺陷。
+8. **`bin/silent-capture-agent.exe` 改了 C# 源码就必须重编**（`csc /target:exe /optimize+`，
+   产物 14336 B）。源码注释里也不带任何本机路径。
 
 ## v0.1.0（已发版）
 

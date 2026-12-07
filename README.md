@@ -267,6 +267,9 @@ silent_screenshot({
     工具从会话里静默消失（重启后必现，且错误信息完全指不到 BOM）。
     `qt.ps1` 反过来必须带 BOM，否则 PowerShell 5.1 按 ANSI 读中文注释。
     这两条都有测试守着。
+18. **目标刚退出那一刻可能读不到前台**（`pid=0`）。此时 `attributable=false`、
+    结论写「无法自证：no foreground window at sample time」，**不会被说成**
+    「别人切走的」。三态而非两态：没抢 / 抢了 / 没读到，后者原样说出来。
 
 ## Qt 路线夹具
 
@@ -301,7 +304,7 @@ qmake.exe scripts/fixture-qt/fixture.pro && mingw32-make.exe
 ## 自测
 
 ```
-node test.mjs                       # 发版判据用：五套，输出 PASS n / FAIL 0
+node test.mjs                       # 发版判据用：六套，输出 PASS n / FAIL 0
 node test.mjs --quick               # 只跑 load（不启浏览器）
 node test.mjs --with-negative       # 额外跑反向验证（B 段会短暂抢前台后还原）
 node test.mjs --only load,web       # 指定子项
@@ -311,14 +314,17 @@ node test.mjs --only load,web       # 指定子项
 用例会起一个进程，默认跳过；要跑就设 `SC_QT_E2E=1`。
 
 
-默认四套共 20 个测试，**全部不打扰前台**：
+默认六套：两套脚本式端到端（`load` / `web`）+ 四套共 41 个 `node:test` 用例，
+**全部不打扰前台**：
 
 | 套 | 覆盖 | 打扰前台 |
 |---|---|---|
 | `load` | 模块可加载、工具可注册、schema 过宿主校验 | 否 |
-| `web` (e2e) | 网页路线端到端，含证据层 7 次采样与 sidecar 落盘 | 否 |
+| `web` (e2e) | 网页路线端到端，含证据层采样与 sidecar 落盘 | 否 |
+| `foreground` | 前台样本规整与判定：pid=0 不得说成「别人切的」，三态判定 | 否 |
 | `evidence` | 窗口 diff 五级判定、时间线归因、空采样不假装干净 | 否 |
 | `interactive` | 点击/输入/元素截图/仿真/懒加载，10 个用例 | 否 |
+| `qtroute` | qt.ps1 双 BOM 规矩、目录参数规范化、旧图不顶替、进程树收尾 | 否 |
 
 `test.mjs` 是发版流水线第 1 步的入口（`scripts/release.mjs` 只认插件根目录下的
 `/^test.*\.mjs$/`，并要求输出里有 `PASS <n>` 与 `FAIL <n>`）。它**不进发布包**：

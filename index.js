@@ -26,9 +26,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { describePng } from './lib/png.js'
-import { readForeground, judgeForeground, agentReady } from './lib/foreground.js'
+import { readForeground, judgeForeground, agentReady, foregroundReport } from './lib/foreground.js'
 import {
   snapshotWindows, diffWindows, startWatcher, judgeTimeline, writeSidecar, evidenceReady,
+  redactForegroundSample,
 } from './lib/evidence.js'
 import { captureWeb, findBrowser } from './lib/web.js'
 import { captureElectron, findElectron, electronReady } from './lib/electron.js'
@@ -165,37 +166,8 @@ function qtPrefixDir(grabArgs) {
 
 /**
  * 前台自检 —— 工具返回里必须有这一块，而且读不到时必须说读不到。
+ * 组装逻辑住在 lib/foreground.js（foregroundReport），这样它能被单独测试钉住。
  */
-function foregroundReport(before, after, verdict, ourPids) {
-  const chain = after.chain?.length ? after.chain.join(' < ') : '(空)'
-
-  let conclusion
-  if (!verdict.attributable) {
-    // 读不到就如实说读不到，绝不当成「没抢」
-    conclusion = `无法自证：${before.error || after.error || '前台探针不可用'}`
-  } else if (verdict.stole) {
-    conclusion = verdict.restored
-      ? `我方抢了一次前台，已还原给 ${verdict.restoredBy}（算擦边，如实报出）`
-      : `我方抢了一次前台且还原失败（${verdict.restoredBy}）`
-  } else if (verdict.changedByOthers) {
-    conclusion = '前台换过，但换到的是别的程序自己切的，与本次抓图无关'
-  } else {
-    conclusion = '前台没动过，没打扰使用者'
-  }
-
-  return {
-    before: `${before.name || '?'}(${before.pid})`,
-    after: `${after.name || '?'}(${after.pid})`,
-    chain,
-    attributable: verdict.attributable,
-    stole: verdict.stole,
-    changedByOthers: verdict.changedByOthers,
-    restored: verdict.restored,
-    restoredBy: verdict.restoredBy,
-    ourPids,
-    conclusion,
-  }
-}
 
 /** 把路线细节压成一段可读文本，避免 output schema 为三条路线各开一套字段。 */
 function detailText(extra) {
@@ -669,10 +641,17 @@ export function apply(ctx, config = {}) {
       const disturbed = (verdict.stole && !verdict.restored)
         || winDiff.addedOnScreen.some((w) => w.ours)
         || timeline.oursSeen.length > 0
+      // sidecar 里不落前台窗口标题：那常是用户的文件名 / 私信 / 文档名。
+      // 判定只需要 pid、进程名、归属链，标题一个都用不到。
       const evidencePath = writeSidecar(outPath, {
         route,
         png: { ...png, elapsedMs: shot.ms },
-        foreground: { before, after, verdict, ourPids },
+        foreground: {
+          before: redactForegroundSample(before),
+          after: redactForegroundSample(after),
+          verdict,
+          ourPids,
+        },
         windows: {
           before: { count: winBefore.count, available: winBefore.available },
           after: { count: winAfter.count, available: winAfter.available },

@@ -53,6 +53,12 @@ const SUITES = [
     // 无头浏览器：不开窗、不抢前台
   },
   {
+    name: 'foreground',
+    label: 'tests/foreground.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'foreground.test.mjs')],
+    // 纯函数断言：样本规整与判定，不起进程、不碰前台
+  },
+  {
     name: 'evidence',
     label: 'tests/evidence.test.mjs',
     argv: [path.join(ROOT, 'tests', 'evidence.test.mjs')],
