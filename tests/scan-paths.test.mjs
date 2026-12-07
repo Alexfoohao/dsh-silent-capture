@@ -148,3 +148,32 @@ test('豁免片段被剔除后，同一行里别处的裸机器名仍要报出',
   assert.equal(code, 1, `同一行里的机器名必须报出，实际输出：\n${out}`)
   assert.match(out, /计算机名/)
 })
+
+test('逗号/竖线/与号/括号分隔时，后面的真实路径必须被报出', () => {
+  // 「剔除豁免片段」那一版的正则尾部是 [^\s"'`;]*，它不认 , | & ( )，
+  // 于是 H:\Qt\6.8.3,H:\Apps\... 整段被当成 Qt 路径吃掉。
+  // 而 PATH / envPath 里用这些符号拼接多个目录极其常见，不是刁钻写法。
+  const qt = `${DRIVE}${BS}${BS}Qt${BS}${BS}6.8.3`
+  const real = `${DRIVE}${BS}${BS}${REST}`
+  const seps = [',', '|', '&&', '(', ')', ':']
+  for (const sep of seps) {
+    const body = `envPath: ${qt}${sep}${real}${BS}${BS}run.ps1\n`
+    const { code, out } = runScan({ 'a.txt': body })
+    assert.equal(code, 1, `分隔符 "${sep}" 后面的真实路径被漏掉了，实际输出：\n${out}`)
+  }
+})
+
+test('路径穿越 .. 藏在豁免路径里时必须被报出', () => {
+  // H:\Qt\..\..\Apps\... 名义上以 Qt 开头，实际指向本机工作目录。
+  const body = `${DRIVE}${BS}${BS}Qt${BS}${BS}..${BS}${BS}..${BS}${BS}${REST}\n`
+  const { code, out } = runScan({ 'a.txt': body })
+  assert.equal(code, 1, `路径穿越必须被报出，实际输出：\n${out}`)
+})
+
+test('大小写不敏感规则重建后仍然不敏感（h:\\apps\\... 必须被报出）', () => {
+  // 守住「重建正则时丢掉 i flag」那个缺陷：全小写写法必须照样命中。
+  const body = `p = 'h:${BS}${BS}${REST.toLowerCase()}'\n`
+  const { code, out } = runScan({ 'a.txt': body })
+  assert.equal(code, 1, `全小写写法必须被报出，实际输出：\n${out}`)
+  assert.match(out, /安装目录绝对路径|工作目录名与本机盘符同现/, `实际输出：\n${out}`)
+})

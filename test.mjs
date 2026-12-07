@@ -83,6 +83,12 @@ const SUITES = [
     // 纯字符串扫描：验证发布前敏感内容扫描器能抓到三种斜杠写法，不起进程、不碰前台
   },
   {
+    name: 'adversarial',
+    label: 'tests/scan-paths-adversarial.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'scan-paths-adversarial.test.mjs')],
+    // 26 个对抗样本：两轮外部复核发现的每一种绕过，都是纯字符串测试
+  },
+  {
     name: 'negative',
     label: 'tests/verify-negative.test.mjs',
     argv: [path.join(ROOT, 'tests', 'verify-negative.test.mjs')],

@@ -53,16 +53,23 @@ const RULES = [
     why: 'DSH 安装位置，属本机环境细节',
   },
   {
+    // exemptable: false —— 路径豁免只该为「通用示例路径」服务，
+    // 不能顺带放行藏在里面的用户名、机器名、品牌名。
+    // 这一层漏洞是复核第 4 轮指出的：
+    //   H:\Qt\6.8.3\logs\MBB摸鱼机器.log 曾被整段放行。
+    exemptable: false,
     name: '用户目录绝对路径',
     re: new RegExp('Users' + SEP + 'Administrator', 'i'),
     why: '本机用户名',
   },
   {
+    exemptable: false,
     name: '计算机名',
     re: /MBB摸鱼|MBB摸魚/,
     why: '机器名，sidecar 里已改成哈希，正文不该再有',
   },
   {
+    exemptable: false,
     name: '客户/品牌名',
     re: /QooTa|Protocket|森九|益适优|NICEGROW/i,
     why: '其他项目名，与本插件无关',
@@ -70,49 +77,96 @@ const RULES = [
   {
     // 插件自己的名字出现是正常的（仓库名、包名、exe 名都叫这个）。
     // 只有「本机目录名 + 盘符」才是问题——那条已由第 1 条规则覆盖。
+    // 中间的字符类排除 , | & ( ) 等分隔符，避免跨过拼接符吃到下一个路径。
     name: '工作目录名与本机盘符同现',
-    re: new RegExp(DRIVE + SEP + '[^\\s"\'`]*' + WORK_DIR),
+    re: new RegExp(DRIVE + SEP + '[^\\s"\'`;,|&()]*' + WORK_DIR),
     why: '本机工作目录，重复覆盖第 1 条',
   },
 ]
 
 const BOM = '\uFEFF'
-/**
- * 返回该行里「已知且已决定保留」的片段（不是整行）。
- *
- * 这里曾经写成「命中就放行整行」，于是：
- *   envPath: H:\Qt\6.8.3; cmd: H:\Apps\...\run.ps1
- * 因为前半句是 Qt 通用示例，后半句夹带的真实路径被一起放过。
- * 那与 `includes(BOM) continue` 是同一类错误：为了放行 A，把 B 也放行了。
- * 所以豁免只剔除命中片段本身，剩下的文本照常判规则。
- */
-const ALLOW_RULES = [
-  // Qt 的 envPath 是 Qt 官方默认安装位置，属通用示例，且不进包
-  { re: /[A-Za-z]:[\\/]+Qt[\\/][^\s"'`;]*/g, why: 'Qt 默认安装路径（通用示例）' },
-  // 通用占位示例
-  { re: /[A-Za-z]:[\\/]+Users[\\/]+<你的用户名>[^\s"'`;]*/g, why: '通用占位示例' },
-]
 
-/** 剔除一行里所有豁免片段，返回剩余文本。 */
-function stripAllowlisted(line) {
-  let rest = line
-  for (const a of ALLOW_RULES) rest = rest.replace(a.re, ' ')
-  return rest
+/**
+ * 这里原本有一套「豁免」机制：先算出 Qt 官方默认安装路径、`Users/<你的用户名>`
+ * 这类通用示例的区间，规则命中若被这些区间完全覆盖就放行。
+ *
+ * 它已经被整块删掉。原因是它为一个**不存在的问题**服务：
+ * 现行六条规则里没有任何一条会命中纯 Qt 路径或纯占位符——
+ * 规则都要求具体的目录段（工作目录名、`Apps` + 安装根、`Users` + 具体用户名）。
+ * 实跑验证：只含 `Qt` 路径与占位符的文件，命中 0 处。
+ *
+ * 而它带来的代价是五层漏洞，每一层病因相同——**放行判断的作用范围比它应有的更大**：
+ *   1. 命中就放行整行      → 同行后面的真实路径一起放过
+ *   2. 剔除豁免片段        → 尾部 `[^\s"'`;]*` 吃到逗号/竖线/与号/括号为止，
+ *                            `H:\Qt\6.8.3,H:\Apps\...` 整段被当 Qt 路径
+ *   3. 区间判定            → 边界对了，但区间**内部**的机器名/品牌名/用户名一并放行
+ *   4. 只豁免路径类规则    → 仍是治标，下一层还会来
+ *   5. （本可预见的）第六层
+ *
+ * 结论：豁免不该存在。规则要么不匹配，要么匹配了就是真问题。
+ * 通用示例路径靠「规则足够具体」自然放行，不靠白名单开洞。
+ * 现在谁想加豁免，先证明有哪条规则会误报——大概率没有。
+ */
+
+/**
+ * 把 `盘符:\a\b\..\..\` 折叠成 `盘符:\`。
+ *
+ * 复核第 5 轮指出的漏洞：前两条路径规则要求本机路径字面紧邻，
+ * 中间插一个 `..` 就绕过了——
+ *   `<盘符>:\foo\..\Apps\Deepseek\secret.ini`    → 应报
+ *   `<盘符>:/foo/../Apps/Deepseek/secret.ini`    → 应报
+ * 这些路径在语义上就是 `<盘符>:\Apps\Deepseek\secret.ini`，只是写法绕了一圈。
+ * 所以扫两份文本：「原样」和「折叠 .. 后」。任一份命中就报。
+ *
+ * 只折叠 `..` 这一定式，不做完整路径规范化——规范化会顺手抹掉别的证据。
+ */
+// 分隔符一律用 [\\/]+ —— 源码里同一个路径可能是单斜杠、双反斜杠（JS 转义）、
+// 四重反斜杠（双写字符串）。这里写成单字符 [\\/] 就会重复当初 {2,4} 那个假阴性根因。
+const FOLD_RE = /([A-Za-z]:[\\/]+)(?:[^\\/\s"'`,;|&()]+[\\/]+)+\.\.[\\/]+/g
+// 折到底之后可能剩下 `盘符:\..\`，它的父目录就是盘符根，语义等同 `盘符:\`。
+// 少了这一条，`H:\a\b\..\..\Apps\Deepseek` 第一次折成 `H:\..\Apps\Deepseek` 就停住了。
+const FOLD_ROOT_RE = /([A-Za-z]:[\\/]+)\.\.[\\/]+/g
+function foldDots(s) {
+  if (!s.includes('..')) return s
+  let out = s
+  // 反复折叠直到稳定；深度设上限，避免病态输入把循环卡住
+  for (let k = 0; k < 8; k++) {
+    const next = out.replace(FOLD_RE, '$1').replace(FOLD_ROOT_RE, '$1')
+    if (next === out) break
+    out = next
+  }
+  return out
 }
 
 function scanText(text, file, out) {
   // 规则与样本字面量就在这两个文件里。扫 git 历史时 file 前面还带提交号前缀，
   // 所以按「路径尾部」判断，不能要求完全相等，否则历史里的它们会被误报。
-  if (file.endsWith(SELF) || file.endsWith(SELF_TESTS)) return
+  if (SELF_FILES.some((s) => file.endsWith(s))) return
   // 只剥掉 BOM 字符本身，绝不能因此跳过整行——
   // 「第一行永远不扫」会让每个文件的开头变成盲区，那是比漏一个文件更坏的假阴性。
   const lines = text.replace(/^\uFEFF/, '').split('\n')
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    // 先剔除豁免片段，残余再判规则；绝不因为豁免而跳过整行
-    const rest = stripAllowlisted(line)
+    const folded = foldDots(line)
+    // 原文与折叠 .. 后的文本都扫。只扫原文会漏 `<盘符>:\foo\..\Apps\Deepseek`，
+    // 只扫折叠版会漏被折叠动作意外改掉的其它证据。两份取并集。
+    const variants = folded !== line ? [line, folded] : [line]
     for (const rule of RULES) {
-      if (!rule.re.test(rest)) continue
+      // 重建正则时必须保留原 flags 里的 i，否则大小写不敏感的规则会被悄悄改成敏感，
+      // 全小写写法立刻漏掉。（示例路径在样本里，本行刻意不写完整字面量。）
+      const re = new RegExp(rule.re.source, rule.re.flags.includes('i') ? 'gi' : 'g')
+      let hit = false
+      for (const text2 of variants) {
+        re.lastIndex = 0
+        let m
+        while ((m = re.exec(text2)) !== null) {
+          if (m[0].length === 0) { re.lastIndex++; continue }
+          hit = true
+          break
+        }
+        if (hit) break
+      }
+      if (!hit) continue
       out.push({ file, line: i + 1, rule: rule.name, why: rule.why, text: line.trim().slice(0, 140) })
     }
   }
@@ -171,6 +225,8 @@ const here = process.cwd()
 // 扫描器的自测文件同理：里面必须写出「应该被命中的样本」，否则测不出抓得住。
 const SELF = 'scripts/scan-paths.mjs'
 const SELF_TESTS = 'tests/scan-paths.test.mjs'
+const SELF_ADVERSARIAL = 'tests/scan-paths-adversarial.test.mjs'
+const SELF_FILES = [SELF, SELF_TESTS, SELF_ADVERSARIAL]
 
 let clean = true
 
