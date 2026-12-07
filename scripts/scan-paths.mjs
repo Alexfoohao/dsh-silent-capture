@@ -87,7 +87,9 @@ function allowlisted(file, line) {
 }
 
 function scanText(text, file, out) {
-  if (file === SELF || file === SELF_TESTS) return // 规则与样本字面量就在这两个文件里
+  // 规则与样本字面量就在这两个文件里。扫 git 历史时 file 前面还带提交号前缀，
+  // 所以按「路径尾部」判断，不能要求完全相等，否则历史里的它们会被误报。
+  if (file.endsWith(SELF) || file.endsWith(SELF_TESTS)) return
   // 只剥掉 BOM 字符本身，绝不能因此跳过整行——
   // 「第一行永远不扫」会让每个文件的开头变成盲区，那是比漏一个文件更坏的假阴性。
   const lines = text.replace(/^\uFEFF/, '').split('\n')
