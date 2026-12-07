@@ -77,6 +77,12 @@ const SUITES = [
     // 只读文件与源码做断言，不起任何进程
   },
   {
+    name: 'scan',
+    label: 'tests/scan-paths.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'scan-paths.test.mjs')],
+    // 纯字符串扫描：验证发布前敏感内容扫描器能抓到三种斜杠写法，不起进程、不碰前台
+  },
+  {
     name: 'negative',
     label: 'tests/verify-negative.test.mjs',
     argv: [path.join(ROOT, 'tests', 'verify-negative.test.mjs')],
