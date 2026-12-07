@@ -8,7 +8,7 @@ import path from 'node:path'
 
 import {
   snapshotWindows, diffWindows, startWatcher, judgeTimeline, writeSidecar, evidenceReady,
-  redactForegroundSample, machineTag,
+  redactForegroundSample, machineTag, redactPath,
 } from '../lib/evidence.js'
 
 test('证据层在 Windows 上可用', () => {
@@ -161,6 +161,26 @@ test('sidecar 不落机器名，只留稳定短哈希', () => {
     assert.match(doc.machine, /^[0-9a-f]{12}$/, 'machine 应是 12 位小写十六进制')
     // 同一台机器两次必须一致，否则「能不能区分机器」这个用途就没了
     assert.equal(doc.machine, machineTag())
+  } finally {
+    if (existsSync(p)) rmSync(p, { force: true })
+  }
+})
+
+// 同一类残留：sidecar 里的 png.file 原本是完整绝对路径，其中必含用户名。
+// 收窄成文件名就够复核用了（sidecar 与 PNG 同目录同名）。
+test('sidecar 里的 png.file 只留文件名，不带目录', () => {
+  const dir = path.resolve(import.meta.dirname, '..', '.runs')
+  const png = path.join(dir, 'path-test.png')
+  const p = writeSidecar(png, {
+    route: 'web',
+    png: { file: path.join(dir, 'path-test.png'), width: 10, height: 10, bytes: 1, sha256_16: 'ab' },
+  })
+  try {
+    const text = readFileSync(p, 'utf8')
+    const doc = JSON.parse(text)
+    assert.equal(doc.png.file, 'path-test.png', 'png.file 只留文件名')
+    assert.equal(doc.png.width, 10, '其余字段要原样保留')
+    assert.ok(!text.includes(dir), 'sidecar 不许出现落盘目录的绝对路径')
   } finally {
     if (existsSync(p)) rmSync(p, { force: true })
   }

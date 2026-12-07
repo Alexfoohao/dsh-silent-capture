@@ -64,6 +64,12 @@ machineTag() 一致: true
 
 版本号 0.2.0 → 0.2.1；索引加 0.2.1 条目。
 
+### 6b. sidecar 里的 `png.file` 带着完整本机路径（自查发现）
+
+同一类问题：`png.file` 原本写绝对路径，其中必含用户名。收窄成文件名——
+sidecar 与 PNG 同目录同名，拿到文件名就能找到，复核够用。新增 `redactPath()`，
+18 项 evidence 用例覆盖（含「不许出现落盘目录的绝对路径」这条断言）。
+
 ### 7. `tests/load.test.mjs` 把本机 DSH 安装路径写死在公开仓库里（自查发现）
 
 原第 36 行：
@@ -102,7 +108,7 @@ C) 显式指到不存在路径   → 未找到，用内置等价检查兜底    
 --- tests/load.test.mjs: PASS exit 0 66ms
 --- tests/e2e.test.mjs web: PASS exit 0 2068ms
 --- tests/foreground.test.mjs: PASS exit 0 101ms   （17 项）
---- tests/evidence.test.mjs: PASS exit 0 1251ms   （17 项）
+--- tests/evidence.test.mjs: PASS exit 0 1251ms   （18 项）
 --- tests/web-interactive.test.mjs: PASS exit 0 18391ms（10 项）
 --- tests/qt-route.test.mjs: PASS exit 0 54ms     （14 项，1 项按设计跳过）
 PASS 6
