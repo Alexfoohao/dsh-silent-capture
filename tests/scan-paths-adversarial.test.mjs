@@ -140,6 +140,39 @@ const CASES = [
     `note = '${USER}'\n`, 0],
   ['纯占位符，无盘符路径',
     `see <你的目录>/x and <TARGET>/y\n`, 0],
+
+  // ── 第 5 轮：`.` 单点段与放宽的穿越段（复核第 6 轮 A/B） ─────────────
+  // 守卫条件 `includes('..')` 把 `./` 这一整类写法跳过了折叠。
+  ['单点段 ./ 正斜杠',
+    `${DRIVE}/Apps/./Deepseek/secret.ini\n`, 1],
+  ['单点段 .\\ 反斜杠',
+    `${DRIVE}${BS}${BS}Apps${BS}${BS}.${BS}${BS}Deepseek${BS}${BS}secret.ini\n`, 1],
+  ['单点段在中间',
+    `${DRIVE}${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}.${BS}${BS}x${BS}${BS}y\n`, 1],
+  ['穿越段上级目录含逗号',
+    `${DRIVE}${BS}${BS}a,b${BS}${BS}..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}x\n`, 1],
+  ['穿越段上级目录含竖线',
+    `${DRIVE}${BS}${BS}a|b${BS}${BS}..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}x\n`, 1],
+  ['穿越段上级目录含空格',
+    `"${DRIVE}${BS}${BS}a b${BS}${BS}..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}x"\n`, 1],
+
+  // ── 第 6 轮：无盘符相对穿越（前两条规则都以「盘符:」开头，匹配不到） ──
+  ['无盘符相对穿越（行首）',
+    `..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}x\n`, 1],
+  ['无盘符相对穿越（引号后）',
+    `p = '..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}x'\n`, 1],
+  ['无盘符相对穿越（等号后）',
+    `root=..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek\n`, 1],
+
+  // ── 反向守卫：收紧之后不许把文档里的占位写法当成命中 ────────────────
+  // 这一条是本轮的重点。上一轮把反斜杠放进边界字符集，立刻误报文档占位示例，
+  // 那等于为盖一个洞开另一个洞。
+  ['文档占位写法 <盘符>:\\Qt\\..\\..\\Apps 不许误报',
+    `<盘符>:${BS}${BS}Qt${BS}${BS}..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}Work${BS}${BS}...\n`, 0],
+  ['存在盘符的 Qt 穿越不带占位，照常折叠后判定',
+    `${QT}${BS}${BS}..${BS}${BS}..${BS}${BS}Apps${BS}${BS}Deepseek${BS}${BS}x\n`, 1],
+  ['折叠不得改变不含点段的普通路径',
+    `see ./docs and ../readme and a/b/c\n`, 0],
 ]
 
 for (const [name, body, want] of CASES) {
