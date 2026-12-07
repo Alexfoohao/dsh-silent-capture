@@ -113,8 +113,38 @@ test('插件自身名字出现不算泄漏', () => {
   assert.equal(code, 0, `插件名不该被判成泄漏，实际输出：\n${out}`)
 })
 
-test('Qt 默认安装路径属通用示例，放行', () => {
+test('纯 Qt 默认安装路径属通用示例，放行', () => {
+  // 注意：这条只测「整行只有 Qt 路径」。豁免是按片段剔除的，
+  // 同行夹带真实路径的情况另有用例守着（见下一条）。
   const body = `envPath: '${DRIVE}${BS}${BS}Qt${BS}${BS}6.8.3${BS}${BS}mingw_64${BS}${BS}bin'\n`
   const { code, out } = runScan({ 'a.txt': body })
-  assert.equal(code, 0, `Qt 默认路径是通用示例，实际输出：\n${out}`)
+  assert.equal(code, 0, `纯 Qt 默认路径是通用示例，实际输出：\n${out}`)
+})
+
+test('Qt 豁免与真实路径同行时，真实路径必须被报出', () => {
+  // 这是「豁免按整行生效」那个漏洞的守门用例。
+  // 前半句是 Qt 通用示例，后半句夹带本机真实路径——后半句必须报出来。
+  const qt = `${DRIVE}${BS}${BS}Qt${BS}${BS}6.8.3${BS}${BS}msvc2022_64`
+  const real = `${DRIVE}${BS}${BS}${REST}${BS}${BS}run.ps1`
+  const body = `envPath: ${qt}; cmd: ${real}\n`
+  const { code, out } = runScan({ 'a.txt': body })
+  assert.equal(code, 1, `Qt 豁免不得掩护同行的真实路径，实际输出：\n${out}`)
+  assert.match(out, /本机工作目录绝对路径/, `必须点名是哪条规则命中，实际输出：\n${out}`)
+})
+
+test('用户名占位豁免与真实路径同行时，真实路径必须被报出', () => {
+  // 同一类漏洞的第二个形态
+  const placeholder = 'C:/Users/<你的用户名>/x'
+  const real = `${DRIVE}${BS}${BS}${REST}${BS}${BS}a.js`
+  const body = `see ${placeholder} and also ${real}\n`
+  const { code, out } = runScan({ 'a.txt': body })
+  assert.equal(code, 1, `占位符豁免不得掩护同行的真实路径，实际输出：\n${out}`)
+})
+
+test('豁免片段被剔除后，同一行里别处的裸机器名仍要报出', () => {
+  const qt = `${DRIVE}${BS}${BS}Qt${BS}${BS}6.8.3`
+  const body = `a: ${qt}; b: MBB摸鱼机器\n`
+  const { code, out } = runScan({ 'a.txt': body })
+  assert.equal(code, 1, `同一行里的机器名必须报出，实际输出：\n${out}`)
+  assert.match(out, /计算机名/)
 })

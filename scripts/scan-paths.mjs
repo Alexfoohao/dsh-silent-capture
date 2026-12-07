@@ -77,13 +77,27 @@ const RULES = [
 ]
 
 const BOM = '\uFEFF'
-/** 该路径是否属于「已知且已决定保留」的通用示例。返回说明或 null。 */
-function allowlisted(file, line) {
+/**
+ * 返回该行里「已知且已决定保留」的片段（不是整行）。
+ *
+ * 这里曾经写成「命中就放行整行」，于是：
+ *   envPath: H:\Qt\6.8.3; cmd: H:\Apps\...\run.ps1
+ * 因为前半句是 Qt 通用示例，后半句夹带的真实路径被一起放过。
+ * 那与 `includes(BOM) continue` 是同一类错误：为了放行 A，把 B 也放行了。
+ * 所以豁免只剔除命中片段本身，剩下的文本照常判规则。
+ */
+const ALLOW_RULES = [
   // Qt 的 envPath 是 Qt 官方默认安装位置，属通用示例，且不进包
-  if (/H:[\\/]+Qt[\\/]/.test(line)) return 'Qt 默认安装路径（通用示例）'
+  { re: /[A-Za-z]:[\\/]+Qt[\\/][^\s"'`;]*/g, why: 'Qt 默认安装路径（通用示例）' },
   // 通用占位示例
-  if (/C:[\\/]+Users[\\/]+<你的用户名>/.test(line)) return '通用占位示例'
-  return null
+  { re: /[A-Za-z]:[\\/]+Users[\\/]+<你的用户名>[^\s"'`;]*/g, why: '通用占位示例' },
+]
+
+/** 剔除一行里所有豁免片段，返回剩余文本。 */
+function stripAllowlisted(line) {
+  let rest = line
+  for (const a of ALLOW_RULES) rest = rest.replace(a.re, ' ')
+  return rest
 }
 
 function scanText(text, file, out) {
@@ -95,10 +109,10 @@ function scanText(text, file, out) {
   const lines = text.replace(/^\uFEFF/, '').split('\n')
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
+    // 先剔除豁免片段，残余再判规则；绝不因为豁免而跳过整行
+    const rest = stripAllowlisted(line)
     for (const rule of RULES) {
-      if (!rule.re.test(line)) continue
-      const why = allowlisted(file, line)
-      if (why) continue
+      if (!rule.re.test(rest)) continue
       out.push({ file, line: i + 1, rule: rule.name, why: rule.why, text: line.trim().slice(0, 140) })
     }
   }
