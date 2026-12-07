@@ -1,0 +1,18 @@
+# dsh-silent-capture bundle patch
+#
+# 装好之后这个插件给 Bot 一个工具：silent_screenshot，
+# 不抢前台、不动鼠标键盘，拍到真实渲染画面。
+#
+# 这里必须用 insert 形式。不带 insert 的 id 行按 loader 语法是「覆盖已有项」，
+# 目标不存在时会被静默跳过 —— 插件就永远不出现（llm-key-pool 那份 patch 里
+# 已经记着这个结论，照它走）。
+- insert:
+    - id: silent-capture
+      name: dsh-silent-capture
+      config:
+        # 不传 route 时走哪条。web 最干净（一个窗口都不开），所以默认 web。
+        defaultRoute: web
+
+        # 出图落盘目录。默认是插件自己的 .shots/ 子目录；
+        # 想换个地方（比如放到项目里便于翻看）就把这行放开改掉。
+        # shotsDir: <你的目录>/silent-shots

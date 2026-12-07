@@ -1,0 +1,54 @@
+{
+  "name": "dsh-silent-capture",
+  "version": "0.1.0",
+  "description": "Silent screenshot for DeepSeek Harness: capture truly rendered windows (headless web, Electron, Qt/native) without ever taking the user's foreground.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/png.js",
+    "lib/foreground.js",
+    "lib/web.js",
+    "lib/electron.js",
+    "lib/qt.js",
+    "scripts/electron-hook.cjs",
+    "scripts/qt.ps1",
+    "bin/silent-capture-agent.exe",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "test.mjs"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "screenshot",
+    "headless",
+    "offscreen",
+    "silent-capture",
+    "no-foreground-steal"
+  ],
+  "author": "Alexfoohao",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Alexfoohao/dsh-silent-capture.git"
+  },
+  "homepage": "https://mymota.pro/dsh/silent-capture.html",
+  "bugs": {
+    "url": "https://github.com/Alexfoohao/dsh-silent-capture/issues"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,15 @@
+# 依赖
+node_modules/
+
+# 开发产物：截图、运行记录、探针日志，都不进包也不进仓库
+.shots/
+.runs/
+.probe/
+
+# npm pack 产物
+*.tgz
+
+# 系统噪音
+Thumbs.db
+desktop.ini
+.DS_Store
