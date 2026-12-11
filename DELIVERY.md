@@ -1491,3 +1491,71 @@ index.js 文件时间  : 2026-12-10 15:11:00
 所以同样不进 files 清单（第 1 步在源码目录运行不受影响）。
 
 `.shots/` 与 `.runs/` 不进交付。
+
+## 第九批：私密桌面的窗口可见性（2026-12-11）
+
+### 一、修掉的那处断链
+
+silent_launch 把目标放在自己那张私密桌面上，但找窗口一直走 EnumWindows ——
+那只枚举调用线程所在的桌面。结果是目标明明在跑，silent_screenshot_targets
+一个窗口都返回不了，「启动 → 查找 → 抓取」断在中间。大肥鱼清单 P0-2。
+
+补上另一半：原生助手新增 SnapshotDesktop(name)（OpenDesktopW +
+EnumDesktopWindows + CloseDesktop，权限只要 DESKTOP_READOBJECTS）与
+desktop 子命令；evidence.snapshotWindows(desktop) 支持指名桌面；	argets
+工具加 desktop 参数。默认（不传）仍然只看用户桌面 —— 那是「屏幕上多了什么」
+这条判据的基础，不能改。
+
+### 二、实测原始输出
+
+夹具 in/window-fixture.exe，私密桌面名 SCDesk_7948_1_639325701967391600：
+
+```
+启动前: 用户桌面 40 个窗口
+启动: pid=52732  desktop=SCDesk_7948_1_639325701967391600  stillRunning=true
+      addedOnScreen=0  stoleForeground=false  用户桌面 40->40
+
+按桌面名 SCDesk_7948_1_639325701967391600: available=true count=3
+  我方: UAC_InputIndicatorOverlayWnd 3693,2013 75x75 title=""
+  我方: UAC Input Indicator 3693,2013 75x75 title=""
+  我方: WindowsForms10.Window.8.app.0.34f5582_r6_ad1 450,450 960x630 title="起找抓链路"
+
+插件推断: 私密桌面 3 个窗口里筛出 1 个目标
+  我方目标: [native] window-fixture(52732) usable=false
+
+用户桌面: count=40  其中我方 pid 的=0
+
+结论: 起 → 找 → 抓 链路已通 —— 私密桌面上找得到目标，用户桌面上没有它
+收尾后私密桌面: available=false（随进程消失，符合预期）
+```
+
+usable=false 的 reason 原文：原生窗口：本插件只提供 electron / qt / web 三条路线，
+这扇窗需要先用 PrintWindow 类工具或换成 web 路线 —— 这是设计上如实标的限制，
+不是缺陷：
+ative 表示「认出来了是什么」，不表示「我能抓它」。
+
+不存在的桌面名：vailable=false、error=could not open desktop "..." for reading。
+必须分得清「空」与「看不了」，否则调用方会把打不开当成桌面上真的什么都没有。
+
+### 三、测试
+
+	ests/launch.test.mjs 新增两条守门用例，源码与安装副本都跑：
+
+```
+源码:     pass 9  fail 0  skipped 0
+安装副本: pass 9  fail 0  skipped 0
+```
+
+主测试 
+ode test.mjs 两端都是 PASS 10 / FAIL 0。
+
+### 四、.commitmsg.txt 被误提交
+
+写提交信息用的临时文件此前被 git add -A 带进了仓库（提交 d986c09），
+里面提到过另一个项目的名字。已从索引移除、加进 .gitignore，.msg.txt
+同样处理。它从来不在 package.json 的 iles 清单里，所以**任何一个发布包
+都没带过它**；也没有任何 tag 指向 d986c09。
+
+全历史扫描仍会命中这一处（d986c097 .commitmsg.txt:17 [客户/品牌名]）。
+按本文件第 98 行那条结论，不做历史重写 —— 重写不减少泄漏，代价却是让已装
+用户看到的 commit 号全变。这一条如实留着，不藏。
