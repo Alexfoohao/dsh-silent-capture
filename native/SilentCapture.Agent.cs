@@ -805,8 +805,36 @@ namespace SilentCapture
                     case "fg": return Foreground();
                     case "chain": return Chain(int.Parse(args[1], CultureInfo.InvariantCulture));
                     case "restore": return Restore(long.Parse(args[1], CultureInfo.InvariantCulture));
-                    case "windows": return Windows(int.Parse(args[1], CultureInfo.InvariantCulture));
+                    // windows needs a pid and nothing else; without one there is nothing to
+                    // enumerate, so say so instead of letting args[1] throw an
+                    // ArgumentOutOfRangeException that reads like a crash.
+                    // (No inline out declaration here: this file is compiled by the C# 5
+                    // compiler that ships with .NET Framework.)
+                    case "windows":
+                        {
+                            int winPid;
+                            if (args.Count < 2 || !int.TryParse(args[1], NumberStyles.Integer,
+                                                                CultureInfo.InvariantCulture, out winPid))
+                            {
+                                EmitErr("windows needs a process id: windows <pid>");
+                                return 2;
+                            }
+                            return Windows(winPid);
+                        }
                     case "desktop": return Desktop(args.Count > 1 ? args[1] : "Default");
+                    // Which desktop am I on? A process started on a private desktop needs
+                    // this to find its own windows: OpenInputDesktop answers "Default",
+                    // which is somebody else's desktop.
+                    case "mydesktop":
+                        {
+                            Json md = new Json();
+                            md.Bool("ok", true)
+                              .Str("desktop", Launcher.MyDesktopName())
+                              .Str("inputDesktop", Launcher.InputDesktopName())
+                              .Int("pid", Process.GetCurrentProcess().Id);
+                            Emit(md);
+                            return 0;
+                        }
                     case "top": return Top();
                     case "screens": return Screens();
                     case "monitor": return Monitor(args.ToArray());

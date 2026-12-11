@@ -201,6 +201,34 @@ namespace SilentCapture
             finally { CloseDesktop(h); }
         }
 
+        // The desktop THIS process is bound to.
+        //
+        // Needed because a process started on a private desktop has no other way to
+        // learn its own name: OpenInputDesktop answers "Default" (the user's desktop),
+        // which is the wrong answer and makes every finder look at the wrong place.
+        // GetThreadDesktop on the calling thread returns the desktop that thread is
+        // attached to, which is what a child inherits and what its windows live on.
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr GetThreadDesktop(int threadId);
+
+        [DllImport("kernel32.dll")]
+        private static extern int GetCurrentThreadId();
+
+        /// <summary>Name of the desktop this process is bound to (not the user's).</summary>
+        public static string MyDesktopName()
+        {
+            IntPtr h = GetThreadDesktop(GetCurrentThreadId());
+            if (h == IntPtr.Zero) return "";
+            try
+            {
+                StringBuilder sb = new StringBuilder(256);
+                int need;
+                if (!GetUserObjectInformationW(h, 2, sb, 512, out need)) return "";
+                return sb.ToString();
+            }
+            finally { /* GetThreadDesktop returns a handle we must not close */ }
+        }
+
         private static int _desktopSeq;
 
         /// <summary>
