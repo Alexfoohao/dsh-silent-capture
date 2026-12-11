@@ -7,7 +7,7 @@
 //
 // 做法：造一个假 ctx 捕获 ctx.tools.register 收到的工具定义，直接调它的 execute。
 // 这样跑的是 index.js 里的真实代码路径，包括 already-running 守卫与归一化。
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -20,6 +20,40 @@ const AGENT = path.join(ROOT, 'bin', 'silent-capture-agent.exe')
 const FIXTURE = path.join(ROOT, 'bin', 'window-fixture.exe')
 const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
 
+// 本次进程创建过的临时目录，收尾时统一兜底再删一遍。
+const CREATED = []
+
+// 删目录，带退避重试。
+//
+// 为什么必须重试：keep 那条用例的目标进程是在 finally 里才 taskkill 掉的，
+// 同一帧去 rmSync 时 exe 句柄往往还没释放，必然 EBUSY/EPERM。原实现写成
+// `try { rmSync } catch {}`，失败被吞掉 —— 测试照样绿，垃圾却留在了 %TEMP%。
+// 大肥鱼实测的正是这个：只跑 keep 那条，sc-keep-* 2 → 3，每次留一个。
+//
+// 删不掉不算异常情况，是正常的时序，等一会儿再来即可。
+async function rmDirWithRetry(dir, tries = 10, delayMs = 250) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // EBUSY / EPERM：句柄未释放，重试
+    }
+    if (!fs.existsSync(dir)) return true
+    if (i < tries - 1) await sleep(delayMs)
+  }
+  return false
+}
+
+// 等进程真正消失。taskkill 返回不代表进程对象已经销毁、文件锁已经放开。
+async function waitGone(pid, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return true
+    await sleep(120)
+  }
+  return false
+}
+
 // 每次用例用一份唯一镜像名的夹具副本。
 //
 // 为什么不能直接共用 bin/window-fixture.exe：silent_launch 有 already-running
@@ -28,15 +62,18 @@ const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
 // 跟被测代码无关。共用名字等于让测试「看机器心情绿」。
 //
 // 复制成唯一名字后，守卫比的是这个唯一名，残留的旧进程不会命中。
-// 收尾时删掉副本，不留垃圾。
 function uniqueFixture(label) {
   const dir = fs.mkdtempSync(path.join(tmpdir(), `sc-${label}-`))
   const exe = path.join(dir, `fixture-${label}-${process.pid}-${Date.now()}.exe`)
   fs.copyFileSync(FIXTURE, exe)
+  CREATED.push(dir)
   return {
     exe,
-    clean: () => {
-      try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+    // 同步收尾（finally 里用）：先等进程真正退出，再带重试删目录。
+    // 返回是否清干净，调用方不关心也得清，所以清理失败由下面的 after 兜底并报错。
+    clean: async (pid) => {
+      if (pid) await waitGone(pid)
+      return rmDirWithRetry(dir)
     },
   }
 }
@@ -104,7 +141,7 @@ test('工具层：silent_launch 不传 keepAlive 时默认留住进程', async (
       '返回后它的窗口必须还在私密桌面 ' + res.desktop + ' 上')
   } finally {
     if (res?.pid) killTree(res.pid)
-    fx.clean()
+    await fx.clean(res?.pid)
   }
 })
 
@@ -125,6 +162,21 @@ test('工具层：silent_launch 显式 keepAlive:false 时到点收工', async (
       '显式 false 时返回后进程必须已经退出，pid ' + pid)
   } finally {
     if (res?.pid) killTree(res.pid)
-    fx.clean()
+    await fx.clean(res?.pid)
   }
+})
+
+// 兜底：本次进程创建的所有临时目录，跑完必须一个都不剩。
+//
+// 判据不是「测试是否绿」，而是「跑完数一下 %TEMP%\sc-* 有没有增长」。
+// 单条用例里的 clean 万一还是失败，这里再删一次；仍然删不掉就报错，
+// 不让垃圾静默留下来。
+after(async () => {
+  const leftovers = []
+  for (const dir of CREATED) {
+    if (!fs.existsSync(dir)) continue
+    if (!await rmDirWithRetry(dir)) leftovers.push(dir)
+  }
+  assert.deepEqual(leftovers, [],
+    '临时目录没清干净，%TEMP% 会越攒越多：' + leftovers.join(', '))
 })
