@@ -8,7 +8,7 @@
 |---|---|---|
 | 网页 / 本地 HTTP 服务 | 无头 Chromium + CDP 截图 | 是，完全不建窗口 |
 | Electron 应用 | `show:false` 隐藏窗口 + 原生 `capturePage` | 是，不进任务栏 |
-| Qt / 原生窗口 | 目标自带抓图参数，窗口照常建在用户桌面上；等目标出图后再涂成全透明（**尚未切到私密桌面**，见已知限制 3） | 否：窗口会真实可见约 0.8 秒，然后透明、不抢前台 |
+| Qt / 原生窗口 | 目标自带抓图参数，跑在本次专属的私密桌面上（`hideMode: 'private-desktop'`，默认） | 否：窗口在用户看不到的桌面上真实可见地跑，用户屏幕上没有它的像素 |
 
 每次调用都返回**三重叠证据**，不是一句「我没打扰你」：
 
@@ -287,13 +287,16 @@ silent_screenshot({
    不给 `grabArgs` 时工具直接报错并说明原因，不会假装拍到了。
 2. **hidden 下 CDP 截图会超时。** 这是 Electron 路线必须走原生 `capturePage` 的原因，
    不是可选优化。想改回 CDP 会直接失败。
-3. **Qt 路线的窗口会在屏幕上真实可见约 0.8 秒。** 这条路线还没有切到私密桌面
-   （私密桌面上 Qt 拿不到显示面，`grabToImage` 直接报 `item's window is not visible`）。
-   现在的做法是照常可见启动，等目标写完图再把窗口涂成全透明（`WS_EX_LAYERED`，
-   `hideMode: 'layered'`）—— 必须先等图，提前涂透明会让抓出来的图发灰。
-   实测：窗口从首次出现到涂透明共可见 **845 ms**，全程 `stoleForeground=false`。
-   所以它是「短暂可见、不抢前台」，不是「从未出现」。要一像素都不出现，
-   应改用网页或 Electron 路线，或等 Qt 路线重建在私密桌面之上。
+3. **Qt 路线需要目标自带抓图参数，且它跑在私密桌面上。** Qt 没有通用的外部抓图办法：
+   hidden 与 `QT_QPA_PLATFORM=offscreen` 都不出图（`item's window is not visible`），
+   `PrintWindow` 在 D3D 渲染上拿不到内容。所以插件负责的是把目标放到一张用户看不到的
+   桌面上、把参数拼对、把图找回。
+   默认 `hideMode: 'private-desktop'`（2026-12-11 起）：目标在私密桌面上**真实可见**
+   地跑（`grabToImage` 要的就是这个），而 DWM 只合成 input desktop，用户屏幕上
+   没有它的像素。实测：出图 61,978 B、`exitCode=0`、`exposureMs=0`、
+   `addedOnScreen=0`、`stoleForeground=false`。
+   旧路 `hideMode: 'layered'` 仍在（在用户桌面上起窗再涂透明），实测窗口真实可见
+   **845 ms**，只在需要对比或私密桌面不可用时使用。
 4. **私密桌面上的窗口要指名桌面才看得见。** `silent_screenshot_targets` 默认只列
    用户桌面（那是「屏幕上多了什么」这条判据的基础，不能改）。`silent_launch` 起的
    目标在自己那张私密桌面上，普通枚举看不到它 —— 把返回里的 `desktop` 传给
