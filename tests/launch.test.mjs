@@ -8,7 +8,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import fs, { existsSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
@@ -110,82 +110,124 @@ test('launch 命令必须存在且能被认出来', { skip: !haveAgent && 'no na
 
 // ---- keepAlive ------------------------------------------------------------
 //
-// �ص��� 2026-12-11 �����ʵ��������Ǹ���ȱ�ݣ����÷��ؼ�ɱ��
-// ԭʵ�������� CloseAll��job �� JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE��
-// �ؾ���͵���ֹ��������ʵ�⣺ÿ 200ms ���̵�̽���� waitMs=0/1500/3000
-// ������ǡ��ͣ�� waitMs ���� ������ dev server ��ץͼ�����������ܳ�����
+// 2026-12-11 实测的那个真缺陷：调用返回即杀。
+// 根因 CloseAll() -> CloseHandle(job)，job 带 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE，
+// 关句柄就地终止整棵树。旧实测：探针每次落盘的条数恰好等于 waitMs，
+// 返回后再等也不增长 —— 于是「起 dev server 再抓图」这条路根本走不通。
 //
-// �ڶ��������� keepAlive ʱײ�����ģ�Ŀ��̳��� stdout �ܵ���Node �Ȳ��� EOF��
-// ʵ������ 500ms �ĵ����ϵ� 6162ms �ŷ��أ���ʱ 6 ���Ŀ���Ѿ��Լ����ˣ�
-// ���ǡ�����ɹ��Ľ��̡������� stillRunning:false��������������ͬʱ��ʱ����
+// 第二个缺陷是管道：目标继承 stdout 写端，Node 等不到 EOF，
+// 实测一个 500ms 的调用被拖到 6162ms，等它回来目标已经自己结束了。
+//
+// 下面两条用例互为对照，缺一条就不成立：
+//   keepAlive 开着 -> 返回后落盘继续增长，进程还在
+//   keepAlive 关掉 -> 返回后落盘停止，进程已退出
+// 只留前者，一个「永远说还活着」的实现也能过；只留后者，一个「永远杀」的实现也能过。
 
-test('keepAlive�����÷��غ�Ŀ���������У��ҵ��ò����ܵ���ס', { skip: !haveAgent && 'no native launcher here' }, async () => {
-  const fs = await import('node:fs')
-  const os = await import('node:os')
-  const log = path.join(os.tmpdir(), `sc-keepalive-${process.pid}-${Date.now()}.log`)
-  const child = path.join(os.tmpdir(), `sc-keepalive-${process.pid}-${Date.now()}.mjs`)
+// 造一个自己会落盘的探针：每 200ms 追加一行，2.5 秒后写 END 收尾。
+function makeProbe(tag) {
+
+  const stamp = process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7)
+  const log = path.join(tmpdir(), 'sc-' + tag + '-' + stamp + '.log')
+  const child = path.join(tmpdir(), 'sc-' + tag + '-' + stamp + '.mjs')
   const logLit = JSON.stringify(log)
-
-  // �ӽ���ÿ 150ms ��һ��������2.5 ����Լ��˳���
   fs.writeFileSync(child, [
     "import fs from 'node:fs'",
     'let n = 0',
-    `const t = setInterval(() => { n++; fs.appendFileSync(${logLit}, 'tick ' + n + '\\n') }, 150)`,
-    `setTimeout(() => { clearInterval(t); fs.appendFileSync(${logLit}, 'END ' + n + '\\n') }, 2500)`,
+    'const t = setInterval(() => { n++; fs.appendFileSync(' + logLit + ", 'tick ' + n + '\\n') }, 200)",
+    'setTimeout(() => { clearInterval(t); fs.appendFileSync(' + logLit + ", 'END ' + n + '\\n') }, 6000)",
   ].join('\n'), 'utf8')
+  return {
+    child,
+    log,
+    lines: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []),
+    // keepAlive 用例会把目标留在后台跑，测试收尾要把它收掉，别留孤儿。
+    kill: () => {
+      for (const line of (() => { try { return execFileSync('wmic', ['process', 'where', "name='node.exe'", 'get', 'ProcessId,CommandLine', '/format:csv'], { encoding: 'utf8', windowsHide: true, timeout: 10000 }).split('\n') } catch { return [] } })()) {
+        if (!line.includes(child.replace(/\\/g, '\\\\')) && !line.includes(child)) continue
+        const pid = line.trim().split(',').pop()
+        if (/^\d+$/.test(pid)) { try { execFileSync('taskkill', ['/PID', pid, '/T', '/F'], { windowsHide: true, timeout: 8000 }) } catch {} }
+      }
+    },
+    cleanup: () => { try { fs.unlinkSync(child) } catch {} try { fs.unlinkSync(log) } catch {} },
+  }
+}
 
-  const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
-  const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
-
+// 进程还在不在：tasklist 按 pid 查，不依赖 process.kill(pid,0) 在某些 Windows
+// 环境下的权限/语义差异。
+function alive(pid) {
   try {
-    // ֻҪ 300ms��Ŀ���� 2.5s�����ñ���ܿ������Ŀ����뻹��д��
+    const out = execFileSync('tasklist', ['/FI', 'PID eq ' + pid, '/FO', 'CSV', '/NH'],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+    return out.includes('"' + pid + '"')
+  } catch { return false }
+}
+
+test('keepAlive 默认开：调用返回后目标还在跑，落盘继续增长', { skip: !haveAgent && 'no native launcher here' }, async () => {
+  const probe = makeProbe('ka-on')
+  const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
+  try {
     const t0 = Date.now()
     const r = await launchHidden({
       executablePath: process.execPath,
-      args: [child],
-      waitMs: 300,
+      args: [probe.child],
+      waitMs: 800,
       keepAlive: true,
     })
     const callMs = Date.now() - t0
 
-    assert.equal(r.keepAlive, true, '������Ҫ˵������� keepAlive')
-    assert.equal(r.privateDesktop, true, 'keepAlive Ҳ������˽������')
-    assert.equal(r.addedOnScreen, 0, 'keepAlive Ҳ�����д��ڽ��û���Ļ')
-    assert.equal(r.stoleForeground, false, 'keepAlive Ҳ������ǰ̨')
+    assert.equal(r.keepAlive, true, '返回体要说明这次是 keepAlive')
+    assert.equal(r.privateDesktop, true, 'keepAlive 也必须落在私密桌面')
+    assert.equal(r.addedOnScreen, 0, 'keepAlive 也不许有窗口进用户屏幕')
+    assert.equal(r.stoleForeground, false, 'keepAlive 也不许抢前台')
+    // 语义说明：keepAlive 时 waitMs 到点只是「看够了」，不是超时，所以 timedOut 必须为 false。
+    // 反过来 keepAlive:false 时 waitMs 到点就是「到点收工」，原生侧会把它记成 timedOut
+    // 并顺手 KillTree —— 那是这条路的设计，不是出错。两条用例各按自己的语义断言。
+    assert.equal(r.timedOut, false, 'keepAlive 下 waitMs 到点不是超时')
 
-    // ʱ�����ţ�Ŀ��� 2.5s�����ܵ�û�Ͽ����������� 2.5s��
-    assert.ok(callMs < 1800, `���ñ���ס�� ${callMs}ms ���� Ŀ����ռ�� stdout �ܵ������÷�����Ϊ���Ѿ�����`)
+    // 管道不许拖住调用：目标要活 2.5s，调用必须早早返回
+    assert.ok(callMs < 2000, '调用被管道拖住了 ' + callMs + 'ms（目标要活 2.5s，说明在等 EOF）')
 
-    assert.equal(r.stillRunning, true, 'keepAlive ���Ŀ���ڵ��÷���ʱӦ��������')
-    assert.equal(r.timedOut, false, 'keepAlive �� waitMs ���㲻�ǳ�ʱ')
+    assert.equal(r.stillRunning, true, 'keepAlive 时目标在调用那一刻应当还活着')
+    assert.equal(alive(r.pid), true, '返回时 pid ' + r.pid + ' 应当还在进程表里')
 
-    const atReturn = lines().length
-    await sleep(900)
-    const later = lines().length
-    assert.ok(later > atReturn, `���غ��ֹ��� 900ms������û�����ӣ�${atReturn} -> ${later}����������ʵ�ѱ���ֹ`)
+    const atReturn = probe.lines().length
+    await sleep(2500)
+    const later = probe.lines().length
+    assert.ok(later > atReturn,
+      '返回后等 2.5 秒落盘没有增长（' + atReturn + ' -> ' + later + '），目标其实已被终止')
+    // 这一条才是「活着」的独立证据：增长可能来自缓冲区延迟刷盘，
+    // 进程表里查得到才是真的还在跑。探针寿命 6s，此刻它本该还在。
+    assert.equal(alive(r.pid), true, '返回 2.5 秒后 pid ' + r.pid + ' 应当仍在进程表里')
   } finally {
-    try { fs.unlinkSync(child) } catch {}
-    try { fs.unlinkSync(log) } catch {}
+    probe.kill()
+    probe.cleanup()
   }
 })
 
-test('keepAlive �ر�ʱ��Ŀ������ý����������¶�', { skip: !haveAgent && 'no native launcher here' }, async () => {
-  // Ĭ����Ϊ���ܱ� keepAlive �ĸĶ���ƫ������ keepAlive ���ǡ����꼴ͣ����
-  const r = await launchHidden({
-    executablePath: FIXTURE,
-    args: ['Ĭ�ϼ�ͣ����'],
-    waitMs: 600,
-  })
-  assert.equal(r.keepAlive, false)
-  assert.equal(r.stillRunning, false, 'û�� keepAlive ʱ��������Ŀ�껹����')
-  assert.equal(r.addedOnScreen, 0)
-})
+test('keepAlive 关掉：调用返回即停，落盘不再增长（反向对照）', { skip: !haveAgent && 'no native launcher here' }, async () => {
+  const probe = makeProbe('ka-off')
+  const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
+  try {
+    const r = await launchHidden({
+      executablePath: process.execPath,
+      args: [probe.child],
+      waitMs: 800,
+      keepAlive: false,
+    })
 
-// ---- already-running ���� ------------------------------------------------
-//
-// ˽������ص�ס��������Ǹ������ز�ס���Ѿ����ܵ��Ǹ���������Ӧ���յ��ڶ���
-// ������ȥ restore + show + focus �û������Ƿݣ�����ֱ�Ӷ����û���ǰ��
-// ����Ψһ���ƹ�˽������͵ǰ̨��·�������Ա����� spawn ֮ǰ������
+    assert.equal(r.keepAlive, false)
+    assert.equal(r.stillRunning, false, 'keepAlive 关掉时请求里不该还挂着进程')
+
+    const atReturn = probe.lines().length
+    await sleep(1500)
+    const later = probe.lines().length
+    assert.equal(later, atReturn,
+      'keepAlive 关掉后目标却还在落盘（' + atReturn + ' -> ' + later + '），说明它没被停掉')
+    assert.equal(alive(r.pid), false, 'keepAlive 关掉后 pid ' + r.pid + ' 不该还在进程表里')
+  } finally {
+    probe.cleanup()
+  }
+})
 
 test('already-running �������ϳ�ͬ����������', async () => {
   const { runningByName } = await import('file:///' + path.join(ROOT, 'lib', 'launch.js').replace(/\\/g, '/'))

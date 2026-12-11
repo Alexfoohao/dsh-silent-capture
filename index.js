@@ -1318,10 +1318,12 @@ export function apply(ctx, config = {}) {
         },
         keepAlive: {
           type: 'boolean',
-          description: 'Leave the target running after the call returns. Default false. Set it when '
-            + 'you intend to use the program for more than this one call — a dev server you will '
-            + 'then screenshot, an app you will interact with. A detached holder keeps the private '
-            + 'desktop and the job alive and releases both when the target exits, so nothing leaks. '
+          description: 'Leave the target running after the call returns. Default true — a launch '
+            + 'that dies the moment the call returns is useless for the thing launches are for: '
+            + 'start a dev server, then screenshot it; start an app, then interact with it. '
+            + 'A detached holder keeps the private desktop and the job alive and releases both when '
+            + 'the target exits, so nothing leaks. Set false when you only want the program to run '
+            + 'for this one call and then be cleaned up. '
             + 'Check stillRunning on the result: a short-lived target can finish on its own first. '
             + 'While it runs, the target has no console: its stdout and stderr go nowhere, so read '
             + 'anything it reports from a file it writes instead.',
@@ -1430,7 +1432,10 @@ export function apply(ctx, config = {}) {
         args: args.args || [],
         cwd: args.cwd,
         waitMs: args.waitMs ?? 0,
-        keepAlive: Boolean(args.keepAlive),
+        // Default true: a launch that dies when the call returns cannot do the one thing
+        // launches exist for. Callers that want a one-shot run pass keepAlive: false
+        // explicitly, which is a clearer statement of intent than relying on a default.
+        keepAlive: args.keepAlive === undefined ? true : Boolean(args.keepAlive),
         visible: Boolean(args.visible),
       })
       return {
