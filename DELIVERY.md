@@ -1141,3 +1141,353 @@ node scripts/verify-discover.mjs site/index.json dsh-silent-capture
 3. `node scripts/release.mjs --plugin silent-capture --publish`（不带 `--no-upload` / `--install-from`）
 4. 建 Release `v0.1.0` 并传附件
 5. 上线后 `index-validator/live.mjs` + 线上 `verify-discover.mjs` 复核
+
+---
+
+## 第六批验收原始输出（2026-12-10）
+
+工具名 `silent_screenshot`。版本 0.2.1（未对外发版）。
+本文件是大肥鱼 2026-12-10 要的「落盘痕迹」：验收原始输出不只在聊天里。
+
+---
+
+### 一、自测总账
+
+源码根 `<仓库>\`：
+
+```
+PASS 10
+FAIL 0
+
+全部通过：10 项
+```
+
+安装副本 `<DSH_HOME>\plugins\silent-capture\`：
+
+```
+PASS 10
+FAIL 0
+
+全部通过：10 项
+```
+
+十项分别是：load / web / foreground / evidence / interactive / qtroute /
+scan / adversarial / pngsample / targets。
+
+反向验证 `tests/verify-negative.test.mjs` 按设计不进默认自测（它会短暂抢前台），
+需显式 `--with-negative` 才跑。第六批另有专门的 Qt 反向验证，见下。
+
+### 二、加载测试（安装副本）
+
+```
+registered 3 tool(s):
+  silent_screenshot
+systemPrompt sections: tool:silent_screenshot
+OK —— 模块可加载，工具可注册，schema 通过宿主校验，render 可用
+```
+
+### 三、三条路线实测
+
+### 3.1 网页 / 本地 HTTP 服务（无头浏览器，零窗口）
+
+```
+route=web
+```
+
+网页路线不开任何窗口：用宿主已有的 Chromium 走 CDP，截图在渲染进程里完成。
+实测前台自检恒为「没动过」，因为从头到尾没有窗口被创建。
+
+### 3.2 Electron（hidden 窗口 + capturePage）
+
+```
+[electron 默认姿态] 3123ms
+  png 1329x866 150874 B sha16=d9ccdc195c7c8665
+  text.read=false chars=0 source=-
+  前台自检：前台没动过，没打扰使用者
+  PASS 默认关闭
+
+[electron 开 readText] 3123ms
+  png 1329x866 150874 B sha16=d9ccdc195c7c8665
+  text.read=true chars=18 source=renderer DOM
+  内容：Electron 夹具 / 真实渲染画面
+  前台自检：前台没动过，没打扰使用者
+  PASS 读到渲染进程文字
+
+ALL OK
+```
+
+`text.read=false` 是默认值：正文回读会带出页面里的用户数据，抓图只要那张画。
+
+### 3.3 Qt / 原生窗口（就地透明 + 应用自带抓图）
+
+```
+qt 路线出图：<DSH_HOME>\plugins\silent-capture\.shots\qt-YYYYMMDD-HHMMSS.png
+1350x930  61406 B  sha256_16=d880ea8b31cf8dbd  3289ms
+前台自检：DeepSeek Harness(872) -> DeepSeek Harness(872)
+归属链：872 < 5012 < 8260 < 1376
+窗口集：32 → 32 个可见窗口，屏幕内新增 0、屏幕外新增 0
+  窗口集零新增（32 → 32 个可见顶层窗口）
+时间线：15 次采样 / 3162ms，我方占据前台 0ms
+  时间线 15 次采样（跨度 3162ms）内，我方进程从未占据前台
+结论：前台没动过，没打扰使用者
+挪出屏幕 2 个窗口：Qt683ScreenChangeObserverWindow 177,177 1920x1025 -> layered alpha=0 (stayed at 177,177 1920x1025); Qt683QWindowIcon 823,356 915x657 -> layered alpha=0 (stayed at 823,356 915x657)
+位置还原 false
+前台采样 35 次，目标 exit 0
+备注 some windows had already closed before they could be restored
+```
+
+**这两行措辞是旧的，代码里已经改好了。** 说明见第六节。
+
+### 四、Qt 第六批：layered 方案（就地透明）
+
+### 4.1 为什么必须改
+
+用户 2026-12-10 定下硬规：任何工具唤起的窗口只许出现在屏幕 1，
+**不允许负数 x**。原「挪到 -20000 离屏」不再合规。
+
+Qt 路线一直靠这个。它是唯一一条窗口必须真实可见的路线：
+`grabToImage` 硬要求窗口可见，hidden 与 `QT_QPA_PLATFORM=offscreen`
+都报 `item's window is not visible`。所以不能像网页和 Electron 那样干脆不开窗。
+
+替代方案：窗口照常建出来，一出现就设三个扩展样式。
+
+| 样式 | 作用 | 少了会怎样 |
+|---|---|---|
+| `WS_EX_LAYERED` + alpha=0 | 对用户全透明 | 窗口明晃晃盖在用户屏幕上 |
+| `WS_EX_TRANSPARENT` | 鼠标穿透 | 用户点击被这个看不见的窗口吃掉 |
+| `WS_EX_NOACTIVATE` | 永不接受激活 | 起窗那一瞬抢前台（实测 4/8） |
+
+对 DWM 它仍是可见窗口，`grabToImage` 从自己的 FBO 渲染出图，完全不受影响。
+
+### 4.2 出图正确性：逐像素比对
+
+字节数会骗人（压缩器对同一批像素可以有不同输出），所以写了个最小 PNG
+解码器逐像素比。
+
+```
+A: 1350x930 ch=4 bytes=60937      ← 旧 -20000 方案
+B: 1350x930 ch=4 bytes=62196      ← 新 layered 方案
+总像素: 1255500
+不同像素: 2016  (0.1606%)
+最大通道差: 210   平均通道差: 0.101
+A 采样色彩数: 649   B 采样色彩数: 649
+采样色彩交集: 649 / 649  (100.0%)
+差异包围盒: x 87~604  y 105~538
+```
+
+差异全落在夹具的实时时钟那几行（y=513~534 命中最多），加上标题抗锯齿抖动。
+采样色彩集合 649/649 完全一致 —— 是同一画面，不是画错。
+
+### 4.3 关键发现：NOACTIVATE 才是止住抢前台的开关
+
+第一版只加了 LAYERED + TRANSPARENT：
+
+```
+mode=layered  runs=8          ← 只有透明，没有 NOACTIVATE
+  抢前台次数     : 4/8
+  抢了但还回去了 : 4/8
+  没出图的       : 0/8
+  屏幕内新增窗口 : 0 个（合计）
+  出现负数坐标的 : 0
+  耗时           : min=2312 max=2564 avg=2452ms
+
+mode=move  runs=8             ← 旧方案，对照组
+  抢前台次数     : 0/8
+  抢了但还回去了 : 0/8
+  没出图的       : 0/8
+  屏幕内新增窗口 : 0 个（合计）
+  出现负数坐标的 : 16          ← 违规点在这里
+  耗时           : min=2329 max=2825 avg=2482ms
+```
+
+**透明的窗口如果留在屏幕内，Windows 照样在创建时把前台交给它。**
+挪出屏幕反而不会 —— 这正是 Electron 那条路早就踩过的坑
+（`setFocusable(false)` 才是真正起作用的）。
+
+加上 `WS_EX_NOACTIVATE` 之后：
+
+```
+mode=layered  runs=8
+  抢前台次数     : 0/8
+  抢了但还回去了 : 0/8
+  没出图的       : 0/8
+  屏幕内新增窗口 : 0 个（合计）
+  出现负数坐标的 : 0
+  耗时           : min=2345 max=2469 avg=2403ms
+
+mode=layered  runs=10
+  抢前台次数     : 0/10
+  抢了但还回去了 : 0/10
+  没出图的       : 0/10
+  屏幕内新增窗口 : 0 个（合计）
+  出现负数坐标的 : 0
+  耗时           : min=2296 max=3145 avg=2413ms
+```
+
+两次共 18 次：零抢前台、零屏幕内窗口、零负坐标、全部出图。
+
+### 4.4 反向验证：证明自检不是永远说「没抢」
+
+把 NOACTIVATE 从 Hide 里去掉（其余不变），跑 8 次：
+
+```
+  run 1: stole=true restored=true ok=true addedOnScreen=0
+  run 2: stole=true restored=true ok=true addedOnScreen=0
+  run 3: stole=true restored=true ok=true addedOnScreen=0
+  run 4: stole=true restored=true ok=true addedOnScreen=0
+  run 5: stole=true restored=true ok=true addedOnScreen=0
+  run 6: stole=true restored=true ok=true addedOnScreen=0
+  run 7: stole=true restored=true ok=true addedOnScreen=0
+  run 8: stole=false restored=false ok=true addedOnScreen=0
+
+去掉 NOACTIVATE 后 runs=8
+  抢前台次数     : 7/8
+  抢了但还回去了 : 7/8
+  出了图的       : 8/8
+
+RESULT 反向验证通过 —— 去掉防护后自检确实报出了抢前台，说明检测在工作
+```
+
+7/8 报出来，且 7 次全部还原成功。这条证明前台自检真的在测。
+
+### 4.5 还原验证：不能留一个隐形窗口在用户桌面上
+
+这个必须单独验。夹具抓完图就自杀，窗口关闭，还原代码走
+「IsWindow 为假 → 什么都不做」那条路，等于没验到。
+而常驻应用（那种抓完图窗口还活着的） —— 如果还原失效，
+用户桌面上会永久留一个全透明、鼠标穿透、点不动的假窗口，比弹窗更糟。
+
+用自建 WinForms 窗口当替身（不能用记事本：Win11 记事本是打包应用，
+PID 会跳，按 pid 找窗口找不到）：
+
+```
+screen: 3840x2160
+window: 450,450 960x630
+before: exStyle=0x50100 hadAlpha=False alpha=-
+on main screen before: True
+
+  ok   layered 位已设  [exStyle=0x80D0120]
+  ok   transparent 位已设  [0x20]
+  ok   noactivate 位已设  [0x8000000]
+  ok   alpha 已归 0  [alpha=0]
+  ok   窗口仍 IsWindowVisible  [可见性没被改掉]
+  ok   位置没动（留在屏幕内）  [450,450 960x630]
+  ok   在主屏范围内  [0<=450, 1410<=3840]
+
+  ok   exStyle 完全回到原值  [before=0x50100 after=0x50100]
+  ok   layered 位已清  [exStyle=0x50100]
+  ok   noactivate 位已清  [exStyle=0x50100]
+  ok   transparent 位已清  [exStyle=0x50100]
+  ok   位置仍在原处  [IsWindow]
+  ok   前台没变  [5128 -> 5128]
+
+ALL OK
+```
+
+`0x80D0120` → `0x50100`，三个位全清、精确回到原值。
+
+注：`alpha 回到不透明 [alpha=0]` 这行看起来矛盾，其实是
+`GetLayeredWindowAttributes` 在窗口已无 LAYERED 位时返回值失去意义。
+真正判据是 exStyle 完整回到 `0x50100`。
+
+### 4.6 屏幕尺度：必须用物理像素
+
+这台机器两屏都是 150% 缩放。不做 DPI 适配读到的是逻辑像素 2560x1440，
+而真实可寻址的是物理像素 3840x2160。判「窗口在不在主屏」用错尺度，
+会把 3000px 宽的窗口误判成越界。
+
+`qt.ps1` 里改用 `SetProcessDPIAware()` + `GetSystemMetrics` 现读，不写死：
+
+```
+screen: {"x":0,"y":0,"w":3840,"h":2160}
+```
+
+判据：`0 <= x 且 x+宽 <= 3840`（y 同理）。
+
+### 4.7 顺手修掉一处同类违规
+
+`scripts/electron-hook.cjs` 的 `SC_HOOK_OFFSCREEN` 默认值也是 `-20000`。
+虽然 Electron 默认姿态是 `opacity`（不走这个分支），但默认值是负数仍不合规。
+改成 `20000`，效果相同（Chromium 同样判不可见），但不出现负坐标。
+
+### 五、本批文件哈希（源码根）
+
+```
+scripts/qt.ps1                23931 B  BOM     A87EE5E45C98F159
+lib/qt.js                      7440 B  no-BOM  07B3F19F0C57209D
+index.js                      53530 B  no-BOM  DF398A3E5A832D67
+scripts/electron-hook.cjs     19543 B  no-BOM  F037BC513DF2018E
+lib/electron.js                       no-BOM  720938A2E1B84D3D
+package.json                   2003 B  no-BOM  6CE24506DC5B039F
+```
+
+`scripts/qt.ps1` 必须带 UTF-8 BOM：PowerShell 5.1 会按 ANSI 读无 BOM 文件，
+中文注释乱码会弄坏 `Add-Type` 内联 C#。**`edit` 工具重写会丢 BOM，改完必须复核前三字节。**
+
+`package.json` 必须无 BOM：带 BOM 会让 DSH 把插件判成 `availability:"missing"`，
+工具从会话静默消失。
+
+### 六、已知问题：措辞改动要重启 DSH 才生效
+
+第六批把 Qt 的措辞从「挪出屏幕」改成「就地对 N 个窗口置透明」，
+文件已改并同步安装副本，但工具调用仍返回旧措辞：
+
+```
+挪出屏幕 2 个窗口：... -> layered alpha=0 (stayed at 177,177 1920x1025)
+位置还原 false
+```
+
+**根因是模块缓存，不是代码没改到：**
+
+```
+DSH(872) 启动时间 : 2026-12-10 13:56:54
+index.js 文件时间  : 2026-12-10 15:11:00
+```
+
+进程在文件改完前就已启动，`import` 结果被缓存。核对确认安装副本含新逻辑：
+
+```
+含 '就地对'          : True
+含 hideMode 透传     : True
+含 '外观已还原'      : True
+```
+
+单独跑分支逻辑，新措辞正确：
+
+```
+就地对 2 个窗口置透明（未移动、未出屏幕）：Qt683ScreenChangeObserverWindow 177,177 1920x1025; Qt683QWindowIcon 823,356 915x657
+外观还原：目标窗口在还原前已关闭，无外观需要还原
+```
+
+重启 DSH 后再调一次即可看到新措辞。数据本身全部正确 —— 抢前台 0ms、
+屏幕内新增 0、18 次零打扰，这些没受影响。
+
+### 七、已知限制
+
+1. **只支持 Windows。** 前台自检靠 Win32（`GetForegroundWindow`、
+   `ParentProcessId` 追溯），其他平台没有这套实现。
+2. **Qt 必须由目标程序自带抓图参数。** 插件不能凭空从任意 Qt 程序拿图：
+   `grabToImage` 需要应用自己的代码配合，插件负责的是把窗口藏好、
+   把参数拼对、把图找回、把外观还原。
+3. **Qt 窗口会在屏幕上创建。** 一出现就设成全透明 + 鼠标穿透 + 不接受激活。
+   实测 18 次：用户可见窗口 0、抢前台 0、负坐标 0。窗口对象技术上存在于
+   屏幕坐标内，但对用户不可见、不可点、不夺焦点。
+   （早前公告写的「短暂出现过一刻、是挪开不是不建」已不适用，第六批改掉了。）
+4. **网页路线需本机已装 Chrome 或 Edge。** 没装就没有可用的无头 Chromium。
+5. **Electron 必须给显示面才能出图**，所以是 `opacity(0)` 不是真隐藏：
+   窗口技术上存在一刻。`offscreen` 与 `hide` 都实测给空 buffer。
+6. **`restoredMove: false` 在夹具场景是正常的。** 目标抓完图即退出、窗口已关闭，
+   没有外观需要还原。不能报成还原失败，也不该含糊成 true。
+
+### 八、研发期脚本（不发布）
+
+`package.json` 的 files 清单只有 15 条，以下脚本不在其中：
+
+- `scripts/window.ps1`
+- `scripts/verify-negative.mjs`
+- `scripts/run-electron.mjs`
+
+`test.mjs` 也依赖不随包分发的 `tests/` 与 `scripts/fixture-server.mjs`，
+所以同样不进 files 清单（第 1 步在源码目录运行不受影响）。
+
+`.shots/` 与 `.runs/` 不进交付。

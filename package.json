@@ -1,6 +1,6 @@
 {
     "name":  "dsh-silent-capture",
-    "version":  "0.2.1",
+    "version":  "0.2.2",
     "description":  "Silent screenshot for DeepSeek Harness: capture truly rendered windows (headless web, Electron, Qt/native) without ever taking the user\u0027s foreground.",
     "type":  "module",
     "main":  "index.js",
@@ -9,19 +9,22 @@
                     "./package.json":  "./package.json"
                 },
     "files":  [
-                  "index.js",
-                  "lib/png.js",
-                  "lib/foreground.js",
-                  "lib/evidence.js",
-                  "lib/web.js",
-                  "lib/electron.js",
-                  "lib/qt.js",
-                  "scripts/electron-hook.cjs",
-                  "scripts/qt.ps1",
                   "bin/silent-capture-agent.exe",
                   "cordis.patch.yml",
+                  "index.js",
+                  "lib/electron.js",
+                  "lib/evidence.js",
+                  "lib/foreground.js",
+                  "lib/launch.js",
+                  "lib/png.js",
+                  "lib/png-sample.js",
+                  "lib/qt.js",
+                  "lib/targets.js",
+                  "lib/web.js",
+                  "LICENSE",
                   "README.md",
-                  "LICENSE"
+                  "scripts/electron-hook.cjs",
+                  "scripts/qt.ps1"
               ],
     "engines":  {
                     "node":  "\u003e=22"

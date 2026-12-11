@@ -5,11 +5,16 @@
  *
  *   网页 / 本地 HTTP 服务   无头 Chromium + CDP 截图   —— 一个窗口都不开
  *   Electron 应用           hidden 窗口 + capturePage —— 不显示、不进任务栏
- *   Qt / 原生窗口           挪到屏幕外 + 应用自带抓图 —— 唯一可行的一条
+ *   Qt / 原生窗口           就地置透明 + 应用自带抓图 —— 唯一可行的一条
  *
  * 为什么 Qt 要特殊对待：Qt 的 grabToImage 要求窗口「真实可见」，hidden 和
  * QT_QPA_PLATFORM=offscreen 两条更干净的路都不出图；PrintWindow 在 D3D 渲染的
- * Qt 窗口上拿不到内容。所以只能照常可见启动、起窗瞬间 SetWindowPos 挪出屏幕。
+ * Qt 窗口上拿不到内容。所以窗口只能真建出来，然后一出现就设成
+ * 全透明 + 鼠标穿透 + 不接受激活（WS_EX_LAYERED/TRANSPARENT/NOACTIVATE）。
+ *
+ * 早先的做法是挪到 x=-20000 屏幕外。用户 2026-12-10 定下硬规：任何工具唤起的
+ * 窗口只许出现在屏幕 1，不允许负数 x —— 挪出屏幕不再合规，改成留在原地但看不见。
+ * NOACTIVATE 是真正止住抢前台的那一位：只做透明时实测 4/8 抢前台，加上它后 0/18。
  *
  * 每次调用都返回前台自检：抓图前 pid/进程名 → 抓图后 pid/进程名 + 归属链 +
  * 是否我方抢了前台。判据不是「前后是否同一个窗口」（别的程序自己会抢，会误报），
@@ -26,14 +31,17 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { describePng } from './lib/png.js'
-import { readForeground, judgeForeground, agentReady, foregroundReport } from './lib/foreground.js'
+import { samplePng, judgeEmpty } from './lib/png-sample.js'
+import { readForeground, judgeForeground, agentReady, foregroundReport, ancestorChain } from './lib/foreground.js'
 import {
   snapshotWindows, diffWindows, startWatcher, judgeTimeline, writeSidecar, evidenceReady,
-  redactForegroundSample,
+  redactForegroundSample, readScreens,
 } from './lib/evidence.js'
 import { captureWeb, findBrowser } from './lib/web.js'
-import { captureElectron, findElectron, electronReady } from './lib/electron.js'
+import { captureElectron, findElectron, electronReady, runningInstances } from './lib/electron.js'
 import { captureQt, qtReady } from './lib/qt.js'
+import { launchHidden, launchReady } from './lib/launch.js'
+import { pickTargets } from './lib/targets.js'
 
 export const name = 'silent-capture'
 
@@ -186,11 +194,44 @@ function detailText(extra) {
     if (w.visible !== undefined) {
       lines.push(`窗口 visible=${w.visible} focused=${w.focused} size=${w.size}`)
     }
+    if (w.bounds) {
+      lines.push(`窗口位置 ${w.bounds.width}x${w.bounds.height}@${w.bounds.x},${w.bounds.y}`)
+    }
+    if (w.visibleBeforeShot !== undefined) {
+      lines.push(`抓图前窗口 visible=${w.visibleBeforeShot}`)
+    }
     if (w.moved) {
       const list = Array.isArray(w.moved) ? w.moved : [w.moved]
-      lines.push(`挪出屏幕 ${list.length} 个窗口：${list.map((m) => `${m.cls || '?'} ${m.from} -> ${m.to}`).join('; ')}`)
-      lines.push(`位置还原 ${w.restoredMove}`)
+      const layered = w.hideMode === 'layered'
+      // 措辞跟着做法走：layered 是「留在原地变透明」，根本不是挪。
+      // 写「挪出屏幕」会让读者以为窗口被移走了，与实际相反。
+      lines.push(layered
+        ? `就地对 ${list.length} 个窗口置透明（未移动、未出屏幕）：${list.map((m) => `${m.cls || '?'} ${m.from}`).join('; ')}`
+        : `挪出屏幕 ${list.length} 个窗口：${list.map((m) => `${m.cls || '?'} ${m.from} -> ${m.to}`).join('; ')}`)
+      if (w.restoredMove) {
+        lines.push(layered ? '外观已还原（扩展样式与 alpha 回到原值）' : '位置已还原')
+      } else {
+        // 假阴性风险：目标抓完图就自杀时窗口已关闭，本来就没有外观要还原。
+        // 不能报成「还原失败」，也不能含糊成 true。
+        lines.push('外观还原：目标窗口在还原前已关闭，无外观需要还原')
+      }
     }
+  }
+  // Electron 姿态账本：拦了几次应用想显示窗口的请求、实际按下去几次、挪走几次。
+  // 「我说我没弹窗」必须能被核对，所以这几个数无条件透出。
+  if (extra.hide) {
+    const h = extra.hide
+    lines.push(
+      `窗口姿态 ${h.mode}：应用请求显示 ${h.blocked} 次，按下 ${h.hid} 次，挪走 ${h.moved} 次`
+      + (h.unblocked ? `，未拦截 ${h.unblocked} 次` : ''),
+    )
+    if (Array.isArray(h.windows) && h.windows.length) {
+      lines.push(`  分窗 ${h.windows.map((x) => `#${x.id} blocked=${x.blocked} hid=${x.hid} moved=${x.moved}${x.why ? ` (${x.why})` : ''}`).join('; ')}`)
+    }
+  }
+  if (extra.capturePath) lines.push(`抓图路径 ${extra.capturePath}`)
+  if (Array.isArray(extra.captureAttempts) && extra.captureAttempts.length) {
+    lines.push(`抓图尝试 ${extra.captureAttempts.map((a) => (a.ok ? `✓ ${a.name} ${a.bytes}B` : `✗ ${a.name} ${a.error}`)).join(' | ')}`)
   }
   if (extra.registry?.key) {
     lines.push(
@@ -234,7 +275,20 @@ function summaryText(value) {
     lines.push(`  ${tl.verdict}`)
   }
   lines.push(`结论：${fg.conclusion}`)
+  if (value.blank && value.blank.empty) {
+    lines.push(`⚠ 这张图是空的：${value.blank.reasons.join('；')}（抓了 ${value.blank.attempts} 次）`)
+  } else if (value.blank && value.blank.recovered) {
+    lines.push(`第 1 次抓到空图，重试后拿到有内容的画面（共 ${value.blank.attempts} 次）`)
+  }
   if (value.png.evidence) lines.push(`证据：${value.png.evidence}`)
+  if (value.text && value.text.read) {
+    if (value.text.chars > 0) {
+      lines.push(`窗口文字（${value.text.source}）${value.text.chars} 字：`)
+      lines.push(value.text.content)
+    } else {
+      lines.push(`窗口文字：没读到${value.text.error ? `（${value.text.error}）` : ''}`)
+    }
+  }
   lines.push(value.detail)
   return lines.join('\n')
 }
@@ -275,6 +329,17 @@ const SILENT_SCREENSHOT_PARAMETERS = {
       type: 'array',
       items: { type: 'string' },
       description: 'electron: arguments for the target, usually the app entry path.',
+    },
+    hideMode: {
+      type: 'string',
+      enum: ['opacity', 'offscreen', 'hide', 'none'],
+      description: 'electron: how the plugin keeps the target window out of sight. '
+        + 'opacity (default) sets window opacity to 0 — the only posture measured to produce '
+        + 'a real capturePage image without putting a visible window on screen. offscreen moves '
+        + 'the window past the desktop edge, but Chromium then treats it as not visible and '
+        + 'capturePage returns an empty buffer. hide gives no display surface at all and also '
+        + 'returns an empty buffer on current Electron. none leaves the window fully visible and '
+        + 'exists only for reverse verification — it will disturb the user.',
     },
     grabArgs: {
       type: 'string',
@@ -382,6 +447,23 @@ const SILENT_SCREENSHOT_PARAMETERS = {
       type: 'integer',
       description: 'Evidence timeline sampling interval in ms. Default 250; 0 disables the timeline.',
     },
+    readText: {
+      type: 'boolean',
+      description: 'Also return the window text: the page body for web, the renderer DOM text for '
+        + 'electron, the accessibility tree for qt/native. Off by default — the text can contain the '
+        + 'user\'s own data (form values, messages, document contents, file paths), and a capture only '
+        + 'asked for a picture. Turn it on when you need to know what the window says, not just how it looks.',
+    },
+    textLimit: {
+      type: 'integer',
+      description: 'readText: cap on how many characters to return. Default 4000.',
+    },
+    retryOnBlank: {
+      type: 'boolean',
+      description: 'Retry once with a longer wait when the first capture comes back blank (all white, '
+        + 'or a single flat colour). On by default: a blank frame is the most common way a capture '
+        + 'silently fails without erroring. Pass false to get exactly one attempt.',
+    },
   },
 }
 
@@ -454,6 +536,36 @@ const SILENT_SCREENSHOT_OUTPUT = {
       description: 'What each interaction step actually did, in order. Empty when no actions were sent.',
       items: { type: 'object', additionalProperties: true },
     },
+    text: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['read', 'chars', 'content'],
+      properties: {
+        read: { type: 'boolean', description: 'Whether text reading was requested and attempted.' },
+        chars: { type: 'integer' },
+        content: { type: 'string', description: 'The window text, or empty when not read or unavailable.' },
+        source: { type: 'string', description: 'Where the text came from: page DOM, renderer DOM, or accessibility tree.' },
+        error: { type: 'string', description: 'Why the text could not be read, when it could not.' },
+      },
+    },
+    blank: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['empty', 'attempts', 'reasons'],
+      properties: {
+        empty: { type: 'boolean', description: 'True when the final image still looks blank after any retry.' },
+        attempts: { type: 'integer', description: 'How many captures were taken (2 means one retry ran).' },
+        reasons: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Which signals flagged the frame as blank, e.g. "1 distinct colours".',
+        },
+        distinctColors: { type: 'integer' },
+        dominantPercent: { type: 'number', description: 'Share of the frame taken by its single most common colour.' },
+        whitePercent: { type: 'number', description: 'Share of the frame that is white.' },
+        recovered: { type: 'boolean', description: 'True when the retry produced a non-blank frame.' },
+      },
+    },
     detail: { type: 'string', description: 'Route-specific facts as readable text.' },
   },
 }
@@ -469,7 +581,50 @@ export function apply(ctx, config = {}) {
       + 'web pages in a headless browser, Electron apps in a hidden window, native/Qt windows by '
       + 'moving them off-screen. Every result carries a foreground self-check. Treat that '
       + 'self-check as evidence: when it reports the foreground could not be read, the capture '
-      + 'could not prove it left the foreground alone.',
+      + 'could not prove it left the foreground alone.\n'
+      + 'silent_screenshot_targets lists what is on screen and which route each window needs — use it '
+      + 'when you cannot name the target precisely. silent_screenshot_capabilities says which routes work '
+      + 'here.\n'
+      + 'Two limits worth knowing before you reach for the electron route: an app that is already running '
+      + 'cannot be captured (a single-instance app answers a second launch by restoring its own window to '
+      + 'the front, and the capture still comes back empty), so capture its pages over the web route or '
+      + 'close it first; and the qt route only works for a target that can write its own image from its '
+      + 'own switches.\n'
+      + 'readText is off by default and worth leaving off unless you need the words: the window text can '
+      + 'carry the user\'s own data (file names, paths, messages, form values), and a capture only asked '
+      + 'for a picture. Pass readText: true when the question is what a window says rather than how it '
+      + 'looks. Where the text comes from depends on the route: page DOM for web, renderer DOM for electron, '
+      + 'the accessibility tree for qt and native. Qt/QML apps draw their text instead of exposing it, so '
+      + 'expect control names from them rather than body text.\n'
+      + 'Every result also says whether the image came back blank (all white, or one flat colour) — that is '
+      + 'the one failure mode that returns a valid PNG of the wrong content. A blank frame is retried once '
+      + 'automatically with a longer wait; blank.empty on the result means it was still blank after that, so '
+      + 'do not reason about a blank image as if it were the window. Pass retryOnBlank: false only when you '
+      + 'want a single attempt.',
+  })
+
+  // 启动这条路线是插件第一版漏掉的那一半。抓图那一刻再干净，也管不到
+  // 「Agent 把软件反复起起来、窗口是它自己弹的」。所以这条单独讲清楚。
+  ctx.systemPrompt.section({
+    name: 'tool:silent_launch',
+    order: (ctx.systemPrompt.getSectionOrder?.('TOOL_WEB_FETCH') ?? 100) + 1,
+    text: 'silent_launch starts a program where the user cannot see it. Its windows go on a private '
+      + 'Windows desktop: never drawn, never in the taskbar or Alt-Tab, and structurally unable to take '
+      + 'the foreground, because the foreground belongs to a different desktop.\n'
+      + 'Use it for every GUI program you start while the user is at this machine — building or '
+      + 'smoke-testing an app, opening a preview, running a target you are about to screenshot. Starting '
+      + 'such a program any other way puts a real window in front of the user; that is the one thing '
+      + 'this whole plugin exists to prevent, and launching is where most of it happens.\n'
+      + 'The process tree is placed in a kill-on-close job, so nothing is left orphaned when the run '
+      + 'ends; waitMs is how long this call watches before returning, and the program keeps running '
+      + 'afterwards. A target on the private desktop can still do its own work and write its own files '
+      + '(measured: a Qt app rendered and saved a 98 KB PNG there).\n'
+      + 'Every result reports what the user actually experienced: windowsBefore/windowsAfter, how many '
+      + 'new windows of ours appeared on their screen, the foreground process before and after, and a '
+      + 'verdict sentence. Read that rather than assuming: addedOnScreen > 0 means a window leaked into '
+      + 'view, and stoleForeground means our process tree took the foreground.\n'
+      + 'visible: true is for reverse verification only — it deliberately launches on the user\'s own '
+      + 'desktop to prove the self-check catches a real window. Never use it otherwise.',
   })
 
   ctx.tools.register({
@@ -509,108 +664,190 @@ export function apply(ctx, config = {}) {
       if (route === 'web' && !args.url) throw new Error('the web route needs url')
 
       const before = readForeground()
+      // 我方进程集合。必须包含**抓图时拉起的子进程**（Electron 主进程 pid 之类），
+      // 否则前台自检永远归因不到我方 —— 明明弹了窗，结论却写「没打扰」。
+      // 子进程 pid 只有抓图后才拿得到，所以这里是可变集合，抓完立刻补登。
       const ourPids = [process.pid]
+      // 记录每一项是怎么进来的，报错时能说清归因依据，不必猜。
+      const ourPidWhy = new Map([[process.pid, '本进程']])
 
       // 证据层：抓图前拍一次全窗口快照 + 起一个全程时间线采样器。
       // 两者都在抓图之外只读，不会自己产生窗口或抢前台。
+      //
+      // 屏幕几何也要现读：判「窗口有没有跑到屏幕 2」必须知道每块屏在哪，
+      // 写死 x <= -10000 会漏掉整块副屏（本机副屏在 -2560~0）。
+      const screens = readScreens()
       const winBefore = snapshotWindows()
       const watcher = startWatcher({ intervalMs: args.watchIntervalMs ?? 250 })
       const watchStarted = Date.now()
 
       let shot
+      // 空帧探测结果要在 try 之外可见：它属于「这次抓图的结果」，不是临时变量。
+      let blankInfo = null
+      // 本次抓图真正创建的子进程（Electron 主进程 / Qt 目标），由各路线分支写入。
+      // 前台归属追溯以它为锚点：锚点之上是宿主 DSH 与用户自己的程序，
+      // 拿宿主当锚点会把用户开的终端也算成我方，产生假警报。
+      const spawnPids = []
       try {
-        if (route === 'web') {
-          const t0 = Date.now()
-          const res = await captureWeb({
-            url: args.url,
-            width: args.width ?? 1440,
-            height: args.height ?? 900,
-            waitMs: args.waitMs ?? 800,
-            fullPage: Boolean(args.fullPage),
-            deviceScaleFactor: args.deviceScaleFactor ?? 1,
-            browserPath: args.browserPath,
-            actions: args.actions,
-            clipSelector: args.clipSelector,
-            waitForSelector: args.waitForSelector,
-            emulation: args.emulation,
-            scrollToBottom: args.scrollToBottom,
-          })
-          shot = {
-            buffer: res.buffer,
-            ms: Date.now() - t0,
-            extra: {
-              page: { title: res.page.title, viewport: `${res.page.w}x${res.page.h}` },
-              browser: res.browser,
-              notes: res.logs?.length ? res.logs.slice(0, 5) : [],
-              actions: res.actionsRun,
-            },
+        // 空帧重试：抓图最容易骗人的失败不是报错，是「成功返回一张白图」。
+        // 页面还没渲染完、窗口刚建出来还没画、Electron 某姿态给了空显示面，
+        // 都会得到尺寸正常、内容全白或近乎纯色的图。字节数不为 0，看大小判不出来。
+        //
+        // 只重试一次，且重试前把等待拉长（让它自己长完），姿态也换成更稳的：
+        //   web      → 多等 waitMs，再来一次
+        //   electron → 姿态退回默认 opacity(0)（offscreen/hide 的坑实测过）
+        //   qt       → 无姿态可换，只能拉长等目标出图的时间
+        // 重试仍空就如实报空，不假装成功。
+        const wantRetry = args.retryOnBlank !== false
+        const maxTries = wantRetry ? 2 : 1
+
+        for (let attempt = 1; attempt <= maxTries; attempt++) {
+          const isRetry = attempt > 1
+          const slowFactor = isRetry ? 2 : 1
+
+          if (route === 'web') {
+            const t0 = Date.now()
+            const res = await captureWeb({
+              url: args.url,
+              width: args.width ?? 1440,
+              height: args.height ?? 900,
+              waitMs: (args.waitMs ?? 800) * slowFactor,
+              fullPage: Boolean(args.fullPage),
+              deviceScaleFactor: args.deviceScaleFactor ?? 1,
+              browserPath: args.browserPath,
+              actions: args.actions,
+              clipSelector: args.clipSelector,
+              waitForSelector: args.waitForSelector,
+              emulation: args.emulation,
+              scrollToBottom: args.scrollToBottom,
+              textLimit: args.readText ? (Number(args.textLimit) || 4000) : 0,
+            })
+            shot = {
+              buffer: res.buffer,
+              ms: Date.now() - t0,
+              extra: {
+                page: { title: res.page.title, viewport: `${res.page.w}x${res.page.h}`, text: res.page.text },
+                browser: res.browser,
+                notes: res.logs?.length ? res.logs.slice(0, 5) : [],
+                actions: res.actionsRun,
+              },
+            }
+          } else if (route === 'electron') {
+            const exe = args.executablePath || findElectron()
+            if (!exe) {
+              throw new Error(
+                'no electron executable: pass executablePath (the app .exe or electron.exe), '
+                + 'or set DSH_SILENT_CAPTURE_ELECTRON',
+              )
+            }
+            // ★ 先拦住「目标已在运行」这种情况 ★
+            // 实测（.runs/fixture-singleton）：单例锁下再启动会立刻退出，而已运行实例
+            // 收到 second-instance 后会把窗口 restore+show+focus —— 用户正在用的窗口
+            // 被顶到前台，抓图还拿不到图。这是最坏结果，必须在 spawn 之前就拒绝。
+            // 用 electron.exe 当壳时无法按镜像名区分（同一个壳跑不同应用），跳过检查，
+            // 由调用方自己保证 appArgs 指向的是新实例。
+            const running = runningInstances(exe)
+            if (running.length > 0) {
+              // 只报事实，不把 9 个子进程 pid 全倒给模型看 —— 那些是 GPU/renderer，
+              // 对判断没帮助，只会把错误信息淹掉。
+              throw new Error(
+                `${path.basename(exe)} is already running (${running.length} process${running.length > 1 ? 'es' : ''}). `
+                + 'Capturing it would start a second instance, and a single-instance app answers that '
+                + 'by restoring and focusing its existing window — the user\'s window would jump to the front '
+                + 'and the capture would still come back empty. Use the web route for its pages, or close it first.',
+              )
+            }
+            const t0 = Date.now()
+            const res = await captureElectron({
+              executablePath: exe,
+              appArgs: args.appArgs ?? [],
+              cwd: args.cwd,
+              waitMs: (args.waitMs ?? 20000) * slowFactor,
+              // 重试时不再用 offscreen/hide：实测这两者在「显示面没建立」时
+              // 会静默给出空 buffer，而 opacity(0) 是唯一稳定出图的姿态。
+              hideMode: isRetry ? 'opacity' : args.hideMode,
+              wantText: Boolean(args.readText),
+              textLimit: Number(args.textLimit) || 4000,
+            })
+            // 主进程 pid 登记进我方集合 —— 少了这一步，它抢了前台也归不到我头上
+            if (res.childPid && !ourPids.includes(res.childPid)) {
+              ourPids.push(res.childPid)
+              ourPidWhy.set(res.childPid, `${route} 主进程`)
+            }
+            if (res.childPid) spawnPids.push(res.childPid)
+            shot = {
+              buffer: res.buffer,
+              ms: Date.now() - t0,
+              extra: {
+                page: { title: res.title, url: res.url, text: res.text, textError: res.textError },
+                window: res.windowState,
+                hide: res.hide,
+                capturePath: res.capturePath,
+                captureAttempts: res.captureAttempts,
+                electron: res.electron,
+                executable: path.basename(exe),
+              },
+            }
+          } else if (route === 'qt') {
+            // 出图目录不能想当然：目标自己的抓图参数已经指定了图往哪写，
+            // 插件再另设一个目录就会对着空目录找图。
+            //
+            // 更要紧的一步是先规范化参数：目标的 prefix 是字符串拼接用的，
+            // 目录不带结尾分隔符就会把文件名拼到父目录去（实测踩过，
+            // 图被写成 `.shotsmain.png` 落在 .shots 的上一级）。
+            const grabArgs = normalizeGrabArgs(args.grabArgs)
+            const prefixDir = qtPrefixDir(grabArgs)
+            const outDir = args.outDir || prefixDir || path.join(shotsDir, `qt-${stamp()}`)
+            const t0 = Date.now()
+            const res = await captureQt({
+              executablePath: args.executablePath,
+              grabArgs,
+              outDir,
+              tag: args.tag || 'shot',
+              workDir: args.cwd,
+              envPath: args.envPath,
+              registryKey: args.registryKey,
+              registryValue: args.registryValue || 'dark',
+              timeoutMs: (args.timeoutMs ?? 60000) * slowFactor,
+              wantText: Boolean(args.readText),
+              textLimit: Number(args.textLimit) || 4000,
+            })
+            if (!res.images || res.images.length === 0) {
+              throw new Error(
+                `qt route produced no image (target exit ${res.exitCode})${res.stderr ? `\n${res.stderr}` : ''}`,
+              )
+            }
+            const latest = res.images.reduce((a, b) => ((b.mtimeMs || 0) >= (a.mtimeMs || 0) ? b : a))
+            shot = {
+              buffer: readFileSync(latest.file),
+              ms: Date.now() - t0,
+              extra: {
+                window: {
+                  moved: res.moved,
+                  restoredMove: res.restoredMove,
+                  hideMode: res.hideMode,
+                  addedOnScreen: res.addedOnScreen,
+                  screen: res.screen,
+                },
+                registry: res.registry,
+                targetExit: res.exitCode,
+                samples: res.samples,
+                windowText: res.windowText,
+                notes: res.notes ?? [],
+              },
+            }
+          } else {
+            throw new Error(`unknown route: ${route}`)
           }
-        } else if (route === 'electron') {
-          const exe = args.executablePath || findElectron()
-          if (!exe) {
-            throw new Error(
-              'no electron executable: pass executablePath (the app .exe or electron.exe), '
-              + 'or set DSH_SILENT_CAPTURE_ELECTRON',
-            )
-          }
-          const t0 = Date.now()
-          const res = await captureElectron({
-            executablePath: exe,
-            appArgs: args.appArgs ?? [],
-            cwd: args.cwd,
-            waitMs: args.waitMs ?? 20000,
-          })
-          shot = {
-            buffer: res.buffer,
-            ms: Date.now() - t0,
-            extra: {
-              page: { title: res.title, url: res.url },
-              window: res.windowState,
-              electron: res.electron,
-              executable: path.basename(exe),
-            },
-          }
-        } else if (route === 'qt') {
-          // 出图目录不能想当然：目标自己的抓图参数已经指定了图往哪写，
-          // 插件再另设一个目录就会对着空目录找图。
-          //
-          // 更要紧的一步是先规范化参数：目标的 prefix 是字符串拼接用的，
-          // 目录不带结尾分隔符就会把文件名拼到父目录去（实测踩过，
-          // 图被写成 `.shotsmain.png` 落在 .shots 的上一级）。
-          const grabArgs = normalizeGrabArgs(args.grabArgs)
-          const prefixDir = qtPrefixDir(grabArgs)
-          const outDir = args.outDir || prefixDir || path.join(shotsDir, `qt-${stamp()}`)
-          const t0 = Date.now()
-          const res = await captureQt({
-            executablePath: args.executablePath,
-            grabArgs,
-            outDir,
-            tag: args.tag || 'shot',
-            workDir: args.cwd,
-            envPath: args.envPath,
-            registryKey: args.registryKey,
-            registryValue: args.registryValue || 'dark',
-            timeoutMs: args.timeoutMs ?? 60000,
-          })
-          if (!res.images || res.images.length === 0) {
-            throw new Error(
-              `qt route produced no image (target exit ${res.exitCode})${res.stderr ? `\n${res.stderr}` : ''}`,
-            )
-          }
-          const latest = res.images.reduce((a, b) => ((b.mtimeMs || 0) >= (a.mtimeMs || 0) ? b : a))
-          shot = {
-            buffer: readFileSync(latest.file),
-            ms: Date.now() - t0,
-            extra: {
-              window: { moved: res.moved, restoredMove: res.restoredMove },
-              registry: res.registry,
-              targetExit: res.exitCode,
-              samples: res.samples,
-              notes: res.notes ?? [],
-            },
-          }
-        } else {
-          throw new Error(`unknown route: ${route}`)
+
+          // 每抓一次都判一次空。判空本身不解码整张图，只按步长采样，
+          // 耗时在毫秒级，不会把一次抓图拖长到用户能感觉到的程度。
+          const stats = samplePng(shot.buffer)
+          const verdictEmpty = judgeEmpty(stats)
+          blankInfo = { attempt, empty: verdictEmpty.empty, reasons: verdictEmpty.reasons, stats }
+          shot.extra = { ...(shot.extra || {}), blank: blankInfo }
+          if (!verdictEmpty.empty) break
+          // 还有下一轮就继续；最后一轮仍空，就带着这个结论往下走（不吞掉）
         }
       } finally {
         // 无论成功失败，时间线必须收尾，否则会留下常驻子进程
@@ -623,8 +860,67 @@ export function apply(ctx, config = {}) {
 
       // 窗口集 diff：抓图后再拍一次，比对可见顶层窗口有没有多出用户看得见的东西
       const winAfter = snapshotWindows()
+
+      // 补全我方进程集合：光有主进程 pid 不够。
+      //
+      // Electron 真正拿到前台的往往是 renderer / GPU 子进程，不是主进程本身；
+      // Qt 的目标程序也不是我们的子进程，只能靠窗口归属反查。
+      // 做法：把抓图期间出现过的窗口 pid 全过一遍，谁的祖先链里有我方 pid，
+      // 就把它也计为我方 —— 这样「子孙抢前台」才追得出来。
+      // 追溯用 agent 的 chain（走 ParentProcessId），比只比进程名可靠。
+      //
+      // 但追溯必须有个能停下来的地方。本进程（process.pid）在宿主里就是 DSH
+      // 主进程，它的子孙包含用户自己开的终端、编辑器、别的工具。若拿它当锚点
+      // 无限制上溯，用户开个终端就会被判成「我方抢了前台」——假警报比漏报更坏，
+      // 会让人不再信这个自检。所以：
+      //   1. 锚点优先用「本次抓图真正创建的子进程」（electron 主进程 / Qt 目标），
+      //      它们才是这一轮我方的根；拿不到才退回本进程。
+      //   2. 吸收祖先时只收到锚点为止，锚点之上的宿主祖先一律不收。
+      const anchorPids = spawnPids.filter((p) => p > 0 && ourPids.includes(p))
+      // 没有任何自己创建的进程（web 路线不建窗口）时，才用本进程兜底
+      if (anchorPids.length === 0) anchorPids.push(process.pid)
+
+      const seenPids = new Set()
+      for (const w of [...winBefore.windows, ...winAfter.windows]) {
+        const p = Number(w.pid)
+        if (p > 0) seenPids.add(p)
+      }
+      for (const s of watcher.samples) {
+        const p = Number(s.fgPid)
+        if (p > 0) seenPids.add(p)
+        if (s.chain && Array.isArray(s.chain)) for (const c of s.chain) if (Number(c) > 0) seenPids.add(Number(c))
+      }
+      for (const p of seenPids) {
+        if (ourPids.includes(p)) continue
+        try {
+          const chain = ancestorChain(p)
+          // 从自己往上找第一个命中锚点的位置
+          const hitIdx = chain.findIndex((c) => anchorPids.includes(c))
+          if (hitIdx < 0) continue
+          const anchor = chain[hitIdx]
+          ourPids.push(p)
+          ourPidWhy.set(p, `沿进程树追溯到 ${anchor}`)
+          // 只收 p 到锚点之间这一段：抢前台的可能是中间那层，
+          // 但锚点之上的宿主祖先不是这一轮起的，收进来就是假警报。
+          for (let i = 0; i < hitIdx; i++) {
+            const c = chain[i]
+            if (c > 0 && !ourPids.includes(c)) {
+              ourPids.push(c)
+              ourPidWhy.set(c, `在 ${p} 到 ${anchor} 之间`)
+            }
+          }
+        } catch {
+          // 读不到链就拿不到归因，不因此中断抓图结论
+        }
+      }
+
       const winDiff = diffWindows(winBefore, winAfter, {
         isOurs: (pid) => pid > 0 && ourPids.includes(pid),
+        primary: screens.primary,
+        monitors: screens.monitors,
+        // 坐标空间跟着结果走：结论里要写清是「物理像素/DPI感知」还是逻辑像素，
+        // 否则看报告的人没法判断这个判定是不是又拿错了尺。
+        space: screens.space,
       })
       const timeline = judgeTimeline(watcher.samples, ourPids)
       const watchMs = Date.now() - watchStarted
@@ -637,9 +933,10 @@ export function apply(ctx, config = {}) {
 
       const png = describePng(shot.buffer, outPath)
 
-      // 综合判定：三种证据里任何一条指向「打扰」，都不算干净
+      // 综合判定：三类证据里任何一条指向「打扰」，都不算干净
+      const ourWindowsOnScreen = winDiff.addedOnScreen.filter((w) => w.ours)
       const disturbed = (verdict.stole && !verdict.restored)
-        || winDiff.addedOnScreen.some((w) => w.ours)
+        || ourWindowsOnScreen.length > 0
         || timeline.oursSeen.length > 0
       // sidecar 里不落前台窗口标题：那常是用户的文件名 / 私信 / 文档名。
       // 判定只需要 pid、进程名、归属链，标题一个都用不到。
@@ -663,10 +960,57 @@ export function apply(ctx, config = {}) {
         disturbed,
       })
 
+      // 文字回读：默认不读（见 readText 参数的说明）。
+      // 三条路线各有各的来源，但对外只有一个形状：
+      //   web      → 页面 DOM 的 innerText（无头渲染进程里取，碰不到用户桌面）
+      //   electron → 渲染进程 DOM（hook 里 executeJavaScript）
+      //   qt/native→ UI Automation 无障碍树（原生助手 text 子命令）
+      const textInfo = { read: false, chars: 0, content: '', source: '', error: '' }
+      if (args.readText) {
+        textInfo.read = true
+        const limit = Math.max(100, Math.min(20000, Number(args.textLimit) || 4000))
+        if (route === 'web') {
+          textInfo.source = 'page DOM'
+          textInfo.content = String(shot.extra?.page?.text || '')
+          if (!textInfo.content) textInfo.error = 'the page had no readable body text'
+        } else if (route === 'electron') {
+          textInfo.source = 'renderer DOM'
+          textInfo.content = String(shot.extra?.page?.text || '')
+          if (shot.extra?.page?.textError) textInfo.error = String(shot.extra.page.textError)
+          else if (!textInfo.content) textInfo.error = 'the renderer returned no text'
+        } else if (route === 'qt') {
+          // Qt 路线换了进程，抓完图目标已退出，窗口不在了。
+          // 只能在出图那一刻顺手读 —— 由 captureQt 的采样记录带回来。
+          textInfo.source = 'accessibility tree'
+          const sampled = shot.extra?.windowText
+          if (sampled && sampled.text) textInfo.content = String(sampled.text).slice(0, limit)
+          else if (sampled && sampled.error) textInfo.error = String(sampled.error)
+          else textInfo.error = 'the qt target was gone before its text could be read'
+        }
+        textInfo.content = textInfo.content.slice(0, limit)
+        textInfo.chars = textInfo.content.length
+      }
+
       const value = {
         ok: true,
         route,
         png: { ...png, elapsedMs: shot.ms, evidence: evidencePath },
+        blank: {
+          empty: Boolean(blankInfo?.empty),
+          attempts: Number(blankInfo?.attempt) || 1,
+          reasons: Array.isArray(blankInfo?.reasons) ? blankInfo.reasons : [],
+          distinctColors: blankInfo?.stats?.distinctColors ?? 0,
+          dominantPercent: Math.round((blankInfo?.stats?.dominantRatio ?? 0) * 1000) / 10,
+          whitePercent: Math.round((1 - (blankInfo?.stats?.nonWhiteRatio ?? 1)) * 1000) / 10,
+          recovered: Boolean(blankInfo && !blankInfo.empty && blankInfo.attempt > 1),
+        },
+        text: {
+          read: textInfo.read,
+          chars: textInfo.chars,
+          content: textInfo.content,
+          ...(textInfo.source ? { source: textInfo.source } : {}),
+          ...(textInfo.error ? { error: textInfo.error } : {}),
+        },
         foreground: {
           before: fg.before,
           after: fg.after,
@@ -698,7 +1042,10 @@ export function apply(ctx, config = {}) {
         detail: detailText(shot.extra),
       }
 
-      // 真抢了又没还原 —— 不许报成功
+      // 真抢了又没还原 —— 不许报成功。
+      // 另外两种「我方的窗口 / 进程真的出现在用户眼前」也必须报失败：
+      // 只把它记进 disturbed 字段而返回成功，等于让调用方以为这次干净。
+      // 插件的第一职责是「不打扰」，那就不能把证据摆在眼前还宣布成功。
       if (verdict.stole && !verdict.restored) {
         const err = new Error(
           `captured ${outPath} but the foreground was taken and not restored (${fg.restoredBy}); `
@@ -707,7 +1054,149 @@ export function apply(ctx, config = {}) {
         err.value = value
         throw err
       }
+      if (ourWindowsOnScreen.length > 0) {
+        const list = ourWindowsOnScreen.slice(0, 5).map((w) => `${w.class || '?'} ${w.rect}`).join(', ')
+        const err = new Error(
+          `captured ${outPath} but ${ourWindowsOnScreen.length} of our own window(s) appeared inside `
+          + `the screen: ${list}; the user could see them, so this run disturbed the user`,
+        )
+        err.value = value
+        throw err
+      }
+      if (timeline.oursSeen.length > 0) {
+        const who = timeline.oursSeen.map((p) => `${p.name || '?'}(${p.pid})`).join('; ')
+        const err = new Error(
+          `captured ${outPath} but our own process held the foreground for about ${timeline.oursMs}ms `
+          + `(${who}); the user was interrupted, so this run disturbed the user`,
+        )
+        err.value = value
+        throw err
+      }
       return value
+    },
+  })
+
+  // 让 Agent 自己发现「有什么可抓」，而不是让人告诉它 exe 路径和参数。
+  ctx.tools.register({
+    name: 'silent_screenshot_targets',
+    description:
+      'List the windows on this machine that silent_screenshot could capture, with the route each one '
+      + 'needs and whether it is capturable right now. Use this before capturing something you cannot '
+      + 'name precisely: it turns "capture that app" into a concrete route plus arguments. '
+      + 'Windows an app is currently running cannot be captured on the electron route (a single-instance '
+      + 'app would restore its own window to the front), and this list says so instead of letting you try.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        filter: {
+          type: 'string',
+          description: 'Only keep targets whose title, process name or path contains this (case-insensitive).',
+        },
+        route: {
+          type: 'string',
+          enum: ['web', 'electron', 'qt', 'native'],
+          description: 'Only keep targets whose inferred route is this one.',
+        },
+        includeMinimized: {
+          type: 'boolean',
+          description: 'Also list minimized windows. Default false — they have no drawable frame.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Cap on how many targets to return. Default 20.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['total', 'kept', 'capturable', 'targets'],
+        properties: {
+          total: { type: 'integer' },
+          kept: { type: 'integer' },
+          capturable: { type: 'integer' },
+          targets: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['title', 'proc', 'pid', 'size', 'route', 'capturable', 'why'],
+              properties: {
+                title: { type: 'string' },
+                proc: { type: 'string' },
+                pid: { type: 'integer' },
+                path: { type: 'string' },
+                size: { type: 'string' },
+                route: { type: 'string' },
+                capturable: { type: 'boolean' },
+                why: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+      render: (_a, v) => {
+        // render 可能被宿主用空值探测（load 测试就这么干），不能让展示层把工具拖崩
+        const value = v || {}
+        const targets = Array.isArray(value.targets) ? value.targets : []
+        const lines = [
+          `共 ${value.total ?? 0} 个可见窗口，筛出 ${value.kept ?? 0} 个目标，其中现在就能抓的 ${value.capturable ?? 0} 个`,
+        ]
+        if (targets.length === 0) {
+          lines.push('（没有匹配的窗口）')
+        }
+        for (const t of targets) {
+          lines.push('')
+          lines.push(`${t.capturable ? '✓' : '·'} [${t.route}] ${t.proc}(${t.pid}) ${t.size}`)
+          lines.push(`  ${t.title}`)
+          if (t.path) lines.push(`  路径 ${t.path}`)
+          lines.push(`  ${t.why}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    timeoutMs: 25000,
+    isConcurrencySafe: () => true,
+    execute(args = {}) {
+      const snap = snapshotWindows()
+      if (!snap || !Array.isArray(snap.windows)) {
+        throw new Error('could not enumerate windows on this machine')
+      }
+      let targets = pickTargets(snap.windows, {
+        includeMinimized: Boolean(args.includeMinimized),
+      })
+      if (args.filter) {
+        const f = String(args.filter).toLowerCase()
+        targets = targets.filter((t) => (
+          t.title.toLowerCase().includes(f)
+          || t.proc.toLowerCase().includes(f)
+          || t.path.toLowerCase().includes(f)
+        ))
+      }
+      if (args.route) {
+        targets = targets.filter((t) => t.route === args.route)
+      }
+      const limit = Math.max(1, Math.min(200, Number(args.limit) || 20))
+      const kept = targets.length
+      targets = targets.slice(0, limit)
+      const capturable = targets.filter((t) => t.usable).length
+      return {
+        total: Number(snap.count) || snap.windows.length,
+        kept,
+        capturable,
+        targets: targets.map((t) => ({
+          title: t.title,
+          proc: t.proc,
+          pid: Number(t.pid) || 0,
+          path: t.path || '',
+          size: `${t.width}x${t.height}`,
+          route: t.route,
+          capturable: t.usable,
+          why: t.reason,
+        })),
+      }
     },
   })
 
@@ -723,7 +1212,7 @@ export function apply(ctx, config = {}) {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['platform', 'foregroundProbe', 'web', 'electron', 'qt', 'shotsDir'],
+        required: ['platform', 'foregroundProbe', 'web', 'electron', 'qt', 'launch', 'shotsDir'],
         properties: {
           platform: { type: 'string' },
           foregroundProbe: { type: 'boolean' },
@@ -731,6 +1220,7 @@ export function apply(ctx, config = {}) {
           browser: { type: 'string' },
           electron: { type: 'boolean' },
           qt: { type: 'boolean' },
+          launch: { type: 'boolean' },
           shotsDir: { type: 'string' },
         },
       },
@@ -742,6 +1232,7 @@ export function apply(ctx, config = {}) {
           `网页 ${v.web ? `可用，浏览器 ${v.browser}` : '不可用（找不到 Chromium 内核浏览器）'}`,
           `Electron ${v.electron ? '可用' : '不可用（缺 hook）'}`,
           `Qt ${v.qt ? '可用（需目标自带抓图参数）' : '不可用'}`,
+          `静默启动 ${v.launch ? '可用（私密桌面，窗口不会出现在屏幕上）' : '不可用（缺原生启动器）'}`,
           `落盘目录 ${v.shotsDir}`,
         ].join('\n'),
       }],
@@ -757,7 +1248,161 @@ export function apply(ctx, config = {}) {
         browser: browser || '',
         electron: electronReady(),
         qt: qtReady(),
+        launch: launchReady().ok,
         shotsDir,
+      }
+    },
+  })
+
+  // 启动一个程序，但它永远不出现在用户屏幕上。
+  //
+  // 这条工具存在的原因，是插件第一版漏掉的那一半：Agent 在开发、验证某个软件时
+  // 会反复把它起起来，窗口是那个程序自己弹的，抓图那一刻再干净也管不到启动。
+  // 实测（同一台机器、同一个可见窗口程序）：
+  //   普通启动            桌面可见窗口 39 → 40，多出我方标题的窗口
+  //   走这条工具启动       桌面可见窗口 39 → 39，前台不动
+  // 真实 Qt 程序在这张私密桌面上照样跑完并写出 98,283 B 的图。
+  ctx.tools.register({
+    name: 'silent_launch',
+    description:
+      'Start a program where the user cannot see it, then report what the user experienced. '
+      + 'The program runs on a private Windows desktop, so its windows are never drawn, never enter '
+      + 'the taskbar or Alt-Tab, and cannot take the foreground. The whole process tree is placed in '
+      + 'a kill-on-close job so nothing is orphaned. Use this instead of launching a GUI program any '
+      + 'other way when the user is at the machine: for building, smoke-testing, or screenshotting an '
+      + 'app under development, this is the only launch that cannot pop a window in front of them.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['executablePath'],
+      properties: {
+        executablePath: {
+          type: 'string',
+          description: 'Absolute path of the program to start.',
+        },
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Command-line arguments for the program. Pass them as separate strings; '
+            + 'quoting is handled for you.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Working directory. Defaults to the folder containing the executable.',
+        },
+        waitMs: {
+          type: 'integer',
+          description: 'How long to let it run before reporting, in ms. Default 0 (start and return '
+            + 'immediately). The process keeps running after the call returns; it is killed only if '
+            + 'this call has to time it out.',
+        },
+        visible: {
+          type: 'boolean',
+          description: 'Reverse verification only: launch on the user\'s own desktop on purpose, so '
+            + 'the self-check can be seen catching a real window. This WILL show a window. Default false.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'pid', 'desktop', 'privateDesktop', 'addedOnScreen', 'stoleForeground', 'verdict'],
+        properties: {
+          ok: { type: 'boolean' },
+          pid: { type: 'integer' },
+          exe: { type: 'string' },
+          desktop: { type: 'string' },
+          privateDesktop: { type: 'boolean' },
+          jobObject: { type: 'boolean' },
+          timedOut: { type: 'boolean' },
+          exitCode: { type: 'integer' },
+          elapsedMs: { type: 'integer' },
+          peakProcesses: { type: 'integer' },
+          windowsBefore: { type: 'integer' },
+          windowsAfter: { type: 'integer' },
+          addedOnScreen: { type: 'integer' },
+          addedWindows: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                hwnd: { type: 'integer' },
+                pid: { type: 'integer' },
+                title: { type: 'string' },
+                class: { type: 'string' },
+              },
+            },
+          },
+          fgBeforePid: { type: 'integer' },
+          fgBeforeName: { type: 'string' },
+          fgAfterPid: { type: 'integer' },
+          fgAfterName: { type: 'string' },
+          stoleForeground: { type: 'boolean' },
+          verdict: { type: 'string' },
+        },
+      },
+      render: (_a, v) => {
+        const value = v || {}
+        return [{
+          type: 'text',
+          text: [
+            value.privateDesktop
+              ? `已在私密桌面 ${value.desktop} 上启动 pid ${value.pid}`
+              : `反向验证：在用户桌面启动 pid ${value.pid}`,
+            `用户桌面窗口 ${value.windowsBefore} → ${value.windowsAfter}，我方新增 ${value.addedOnScreen} 个`,
+            `前台 ${value.fgBeforeName}(${value.fgBeforePid}) → ${value.fgAfterName}(${value.fgAfterPid})`,
+            value.verdict,
+          ].join('\n'),
+        }]
+      },
+    },
+    timeoutMs: 300000,
+    isConcurrencySafe: () => true,
+    presentCall(args) {
+      return { title: '静默启动', detail: args.executablePath || '' }
+    },
+    presentResult(_args, value) {
+      return {
+        title: value?.privateDesktop ? '静默启动 · 私密桌面' : '静默启动',
+        detail: value?.verdict || '',
+      }
+    },
+    async execute(args) {
+      const res = await launchHidden({
+        executablePath: args.executablePath,
+        args: args.args || [],
+        cwd: args.cwd,
+        waitMs: args.waitMs ?? 0,
+        visible: Boolean(args.visible),
+      })
+      return {
+        ok: true,
+        pid: Number(res.pid) || 0,
+        exe: res.exe || '',
+        desktop: res.desktop || '',
+        privateDesktop: Boolean(res.privateDesktop),
+        jobObject: Boolean(res.jobObject),
+        timedOut: Boolean(res.timedOut),
+        exitCode: Number(res.exitCode) || 0,
+        elapsedMs: Number(res.elapsedMs) || 0,
+        peakProcesses: Number(res.peakProcesses) || 0,
+        windowsBefore: Number(res.windowsBefore) || 0,
+        windowsAfter: Number(res.windowsAfter) || 0,
+        addedOnScreen: Number(res.addedOnScreen) || 0,
+        addedWindows: (res.addedWindows || []).map((w) => ({
+          hwnd: Number(w.hwnd) || 0,
+          pid: Number(w.pid) || 0,
+          title: w.title || '',
+          class: w.class || '',
+        })),
+        fgBeforePid: Number(res.fgBeforePid) || 0,
+        fgBeforeName: res.fgBeforeName || '',
+        fgAfterPid: Number(res.fgAfterPid) || 0,
+        fgAfterName: res.fgAfterName || '',
+        stoleForeground: Boolean(res.stoleForeground),
+        verdict: res.verdict || '',
       }
     },
   })

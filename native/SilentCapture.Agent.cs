@@ -70,6 +70,9 @@ namespace SilentCapture
         public struct RECT { public int Left, Top, Right, Bottom; }
 
         [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
         public struct PROCESS_BASIC_INFORMATION
         {
             public IntPtr Reserved1;
@@ -108,6 +111,198 @@ namespace SilentCapture
             public bool Minimized;
         }
 
+        // One display: full bounds plus the work area (taskbar excluded).
+        // The work area is what decides whether the user could actually see a
+        // window: a window fully below the work area is covered by the taskbar.
+        //
+        // Index here is the index in the EnumDisplayMonitors order, which is also
+        // what MonitorFromWindow results are mapped back to.
+        public struct MonitorEntry
+        {
+            public bool Primary;
+            public int X, Y, W, H;
+            public int WorkX, WorkY, WorkW, WorkH;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, IntPtr rect, IntPtr data);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO info);
+
+        // The authoritative answer to "which display does this window belong to".
+        // It is the same call the shell uses for taskbar / Alt-Tab grouping, so it
+        // matches what the user perceives, and it needs no coordinate arithmetic
+        // on our side - no hard-coded 3840, no assuming the secondary is on the left.
+        //
+        // MONITOR_DEFAULTTONEAREST (2) matters: for a window parked completely off
+        // every display the system returns the NEAREST monitor instead of NULL, so
+        // a window moved to -20000 still gets an answer we can judge.
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        // MONITORINFOF_PRIMARY
+        private const uint MONITOR_PRIMARY = 0x00000001;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+        /// <summary>
+        /// Ask the system which monitor owns a window. Returns null when the answer
+        /// cannot be tied back to an entry from EnumDisplayMonitors.
+        /// </summary>
+        public static MonitorEntry? MonitorOfWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return null;
+            IntPtr hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (hMon == IntPtr.Zero) return null;
+            MONITORINFO mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfoW(hMon, ref mi)) return null;
+            MonitorEntry e = new MonitorEntry();
+            e.Primary = (mi.dwFlags & MONITOR_PRIMARY) != 0;
+            e.X = mi.rcMonitor.Left; e.Y = mi.rcMonitor.Top;
+            e.W = mi.rcMonitor.Right - mi.rcMonitor.Left;
+            e.H = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+            e.WorkX = mi.rcWork.Left; e.WorkY = mi.rcWork.Top;
+            e.WorkW = mi.rcWork.Right - mi.rcWork.Left;
+            e.WorkH = mi.rcWork.Bottom - mi.rcWork.Top;
+            return e;
+        }
+
+        /// <summary>
+        /// Same question, asked about a point instead of a window. Used only as a
+        /// cross-check when a window handle answer looks surprising.
+        /// </summary>
+        public static MonitorEntry? MonitorOfPoint(int x, int y)
+        {
+            POINT pt = new POINT();
+            pt.X = x; pt.Y = y;
+            IntPtr hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if (hMon == IntPtr.Zero) return null;
+            MONITORINFO mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfoW(hMon, ref mi)) return null;
+            MonitorEntry e = new MonitorEntry();
+            e.Primary = (mi.dwFlags & MONITOR_PRIMARY) != 0;
+            e.X = mi.rcMonitor.Left; e.Y = mi.rcMonitor.Top;
+            e.W = mi.rcMonitor.Right - mi.rcMonitor.Left;
+            e.H = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+            e.WorkX = mi.rcWork.Left; e.WorkY = mi.rcWork.Top;
+            e.WorkW = mi.rcWork.Right - mi.rcWork.Left;
+            e.WorkH = mi.rcWork.Bottom - mi.rcWork.Top;
+            return e;
+        }
+
+        /// <summary>
+        /// Turn DPI awareness on, so every coordinate this helper returns (monitor
+        /// geometry AND window rects) is in the same physical-pixel space.
+        ///
+        /// Without this a 150% display reports 2560 wide while GetWindowRect returns
+        /// 3840-wide coordinates - two different rulers in one report. That is not a
+        /// cosmetic mismatch: a window at x=2798 is legal on a 3840-wide screen and
+        /// "out of bounds" on a 2560-wide one, so the same window flips verdict.
+        ///
+        /// Returns whether the process is DPI aware afterwards, so the caller can
+        /// label the coordinate space instead of assuming it worked.
+        /// </summary>
+        public static bool EnsureDpiAware()
+        {
+            try
+            {
+                // Already aware (manifest or an earlier call) - do not fight it.
+                if (IsProcessDpiAware()) return true;
+            }
+            catch { }
+            try { return SetProcessDPIAware(); }
+            catch { return false; }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool IsProcessDpiAware();
+
+        /// <summary>
+        /// Physical-pixel size of the virtual screen, straight from the display
+        /// driver. DESKTOPHORZRES is identical whether or not the process is DPI
+        /// aware, while HORZRES shrinks to the logical size on a scaled display.
+        /// Used to prove the awareness call took effect.
+        /// </summary>
+        public static int[] PhysicalScreenSize()
+        {
+            try
+            {
+                IntPtr hdc = GetDC(IntPtr.Zero);
+                if (hdc == IntPtr.Zero) return null;
+                try
+                {
+                    int deskW = GetDeviceCaps(hdc, 118); // DESKTOPHORZRES
+                    int deskH = GetDeviceCaps(hdc, 117); // DESKTOPVERTRES
+                    int horz = GetDeviceCaps(hdc, 8);    // HORZRES
+                    int vert = GetDeviceCaps(hdc, 10);   // VERTRES
+                    int dpi = GetDeviceCaps(hdc, 88);    // LOGPIXELSX
+                    return new int[] { deskW, deskH, horz, vert, dpi };
+                }
+                finally { ReleaseDC(IntPtr.Zero, hdc); }
+            }
+            catch { return null; }
+        }
+
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("gdi32.dll")] private static extern int GetDeviceCaps(IntPtr hdc, int index);
+
+        /// <summary>Handle validity, without throwing on a closed window.</summary>
+        public static bool IsWindowSafe(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try { return IsWindow(hwnd); } catch { return false; }
+        }
+
+        /// <summary>Window rect in the same space as the monitor geometry.</summary>
+        public static bool TryGetWindowRect(IntPtr hwnd, out RECT r)
+        {
+            r = new RECT();
+            if (hwnd == IntPtr.Zero) return false;
+            try { return GetWindowRect(hwnd, out r); } catch { return false; }
+        }
+
+        public static List<MonitorEntry> EnumMonitors()
+        {
+            List<MonitorEntry> list = new List<MonitorEntry>();
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
+            {
+                MONITORINFO mi = new MONITORINFO();
+                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (!GetMonitorInfoW(hMon, ref mi)) return true;
+                MonitorEntry e = new MonitorEntry();
+                e.Primary = (mi.dwFlags & MONITOR_PRIMARY) != 0;
+                e.X = mi.rcMonitor.Left; e.Y = mi.rcMonitor.Top;
+                e.W = mi.rcMonitor.Right - mi.rcMonitor.Left;
+                e.H = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+                e.WorkX = mi.rcWork.Left; e.WorkY = mi.rcWork.Top;
+                e.WorkW = mi.rcWork.Right - mi.rcWork.Left;
+                e.WorkH = mi.rcWork.Bottom - mi.rcWork.Top;
+                list.Add(e);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
         public static List<WinEntry> SnapshotVisible()
         {
             List<WinEntry> list = new List<WinEntry>();
@@ -134,17 +329,28 @@ namespace SilentCapture
 
         public static string SnapshotJson(List<WinEntry> list)
         {
+            // ProcPath costs a process-open each; dedupe by pid so a window set of 30 rows
+            // typically resolves only a handful of distinct processes.
+            Dictionary<int, string[]> procCache = new Dictionary<int, string[]>();
             StringBuilder sb = new StringBuilder();
             sb.Append('[');
             for (int i = 0; i < list.Count; i++)
             {
                 WinEntry e = list[i];
                 if (i > 0) sb.Append(',');
+                string[] info;
+                if (!procCache.TryGetValue(e.Pid, out info))
+                {
+                    info = new string[] { ProcName(e.Pid), ProcPath(e.Pid) };
+                    procCache[e.Pid] = info;
+                }
                 Json w = new Json();
                 w.Int("hwnd", (long)e.Hwnd)
                  .Int("pid", e.Pid)
                  .Str("class", e.Class)
                  .Str("title", e.Title)
+                 .Str("proc", info[0])
+                 .Str("path", info[1])
                  .Int("x", e.X).Int("y", e.Y)
                  .Int("width", e.W).Int("height", e.H)
                  .Bool("minimized", e.Minimized);
@@ -252,9 +458,179 @@ namespace SilentCapture
             try { return Process.GetProcessById(pid).ProcessName; } catch { return ""; }
         }
 
+        // Full exe path — the target picker needs it: the route (electron / qt / native)
+        // is decided from what kind of executable owns the window, and a bare process
+        // name is not enough (electron.exe could be any of a dozen apps).
+        // MainModule throws Win32Exception for elevated or protected processes, so fall
+        // back to QueryFullProcessImageName with the minimum rights that still answer.
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder buf, ref int size);
+
+        public static string ProcPath(int pid)
+        {
+            if (pid <= 0) return "";
+            try
+            {
+                Process p = Process.GetProcessById(pid);
+                string f = p.MainModule.FileName;
+                if (!string.IsNullOrEmpty(f)) return f;
+            }
+            catch { /* fall through to the API path */ }
+
+            // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            IntPtr h = OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero) return "";
+            try
+            {
+                int size = 1024;
+                StringBuilder sb = new StringBuilder(size);
+                if (QueryFullProcessImageName(h, 0, sb, ref size)) return sb.ToString();
+                return "";
+            }
+            catch { return ""; }
+            finally { CloseHandle(h); }
+        }
+
         public static string RectText(RECT r)
         {
             return (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + "@" + r.Left + "," + r.Top;
+        }
+
+        // ---- UI Automation text read ----------------------------------------
+        //
+        // Why UIA rather than GetWindowText: GetWindowText returns only the caption a
+        // window set for itself. Real content lives in child controls or, for Chromium
+        // and Qt, in pixels with no message-answering child at all. UIA walks the same
+        // accessibility tree a screen reader uses, so it sees what the user sees.
+        //
+        // Uses the managed UIAutomationClient assembly that ships with .NET Framework
+        // (measured present at Framework64\v4.0.30319\WPF). Hand-rolling the COM vtable
+        // would risk an AccessViolation the moment a slot is off by one.
+        //
+        // Every failure returns a reason instead of throwing: a window that refuses UIA
+        // must degrade to "no text", never fail the capture around it.
+
+        public sealed class TextResult
+        {
+            public string Text = "";
+            public int Elements;
+            public string Error = "";
+        }
+
+        public static TextResult ReadText(IntPtr hwnd, int maxChars)
+        {
+            TextResult r = new TextResult();
+            try
+            {
+                System.Windows.Automation.AutomationElement root =
+                    System.Windows.Automation.AutomationElement.FromHandle(hwnd);
+                if (root == null) { r.Error = "FromHandle returned null"; return r; }
+
+                // TextPattern on the root first: some apps (rich editors, document views)
+                // expose the whole body through it, which is far cheaper than walking.
+                try
+                {
+                    object tp = root.GetCurrentPattern(System.Windows.Automation.TextPattern.Pattern);
+                    System.Windows.Automation.TextPattern pat = tp as System.Windows.Automation.TextPattern;
+                    if (pat != null)
+                    {
+                        string all = pat.DocumentRange.GetText(maxChars);
+                        if (!string.IsNullOrEmpty(all))
+                        {
+                            r.Text = Squash(all, maxChars);
+                            r.Elements = 1;
+                            return r;
+                        }
+                    }
+                }
+                catch { /* pattern not supported; fall through to the walk */ }
+
+                // Walk: Name + Value of every descendant, which covers buttons, labels,
+                // list items, table cells and text boxes without a special case each.
+                System.Windows.Automation.Condition any =
+                    System.Windows.Automation.Condition.TrueCondition;
+                System.Windows.Automation.AutomationElementCollection kids =
+                    root.FindAll(System.Windows.Automation.TreeScope.Descendants, any);
+
+                StringBuilder sb = new StringBuilder();
+                int n = 0;
+                int count = 0;
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    if (sb.Length >= maxChars) break;
+                    System.Windows.Automation.AutomationElement el = kids[i];
+                    count++;
+                    string piece = "";
+                    try { piece = el.Current.Name; } catch { /* element raced away */ }
+                    if (string.IsNullOrEmpty(piece))
+                    {
+                        try
+                        {
+                            object vp = el.GetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern);
+                            System.Windows.Automation.ValuePattern v =
+                                vp as System.Windows.Automation.ValuePattern;
+                            if (v != null) piece = v.Current.Value;
+                        }
+                        catch { /* no value pattern */ }
+                    }
+                    if (string.IsNullOrEmpty(piece)) continue;
+                    piece = piece.Trim();
+                    if (piece.Length == 0) continue;
+                    // Dedupe consecutive repeats: many list rows repeat their group label.
+                    if (sb.Length > 0 && sb.ToString().EndsWith(piece)) continue;
+                    sb.Append(piece).Append('\n');
+                    n++;
+                }
+                r.Text = Squash(sb.ToString(), maxChars);
+                r.Elements = count;
+                // 区分两种「空」，不能糊成一句：
+                //   - 树里有元素但都没名字：界面是用绘制出来的（Qt/QML 的 Text 就是），
+                //     UIA 拿不到正文，这是目标侧的限制，不是读失败。
+                //   - 树本身就是空的：窗口还没建好，或这扇窗根本没接无障碍。
+                if (n == 0)
+                {
+                    r.Error = count > 0
+                        ? "the window exposes " + count + " elements but none carry text "
+                          + "(typically Qt/QML drawn text, which does not enter the accessibility tree)"
+                        : "the accessibility tree is empty (window not ready, or it exposes nothing)";
+                }
+                return r;
+            }
+            catch (Exception e)
+            {
+                r.Error = e.GetType().Name + ": " + e.Message;
+                return r;
+            }
+        }
+
+        // Collapse runs of whitespace so the text survives being put in one JSON field.
+        private static string Squash(string s, int maxChars)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = new StringBuilder(s.Length);
+            bool space = false;
+            foreach (char c in s)
+            {
+                if (c == '\r') continue;
+                if (c == '\n')
+                {
+                    if (sb.Length > 0 && sb[sb.Length - 1] != '\n') sb.Append('\n');
+                    space = false;
+                    continue;
+                }
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!space && sb.Length > 0 && sb[sb.Length - 1] != '\n') { sb.Append(' '); space = true; }
+                    continue;
+                }
+                sb.Append(c);
+                space = false;
+                if (sb.Length >= maxChars) break;
+            }
+            return sb.ToString().Trim();
         }
     }
 
@@ -360,9 +736,16 @@ namespace SilentCapture
             }
             catch { /* very old consoles refuse; the ASCII fields still survive */ }
 
+            // Turn on DPI awareness BEFORE anything reads a coordinate. Every number
+            // this helper returns - monitor geometry and window rects alike - must be
+            // in the same physical-pixel space, otherwise a 150% display reports
+            // 2560 wide while window rects arrive in 3840-wide coordinates and the
+            // same window flips verdict depending on which number you compare.
+            Native.EnsureDpiAware();
+
             List<string> args = new List<string>();
             foreach (string a in rawArgs) if (a != "--json") args.Add(a);
-            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|move|top|watch> [args]"); return 2; }
+            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|move|top|watch|screens|monitor|launch> [args]"); return 2; }
 
             string cmd = args[0].ToLowerInvariant();
             try
@@ -374,11 +757,16 @@ namespace SilentCapture
                     case "restore": return Restore(long.Parse(args[1], CultureInfo.InvariantCulture));
                     case "windows": return Windows(int.Parse(args[1], CultureInfo.InvariantCulture));
                     case "top": return Top();
+                    case "screens": return Screens();
+                    case "monitor": return Monitor(args.ToArray());
                     case "watch": return Watch(int.Parse(args[1], CultureInfo.InvariantCulture),
                                                args.Count > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 60000);
                     case "move": return Move(int.Parse(args[1], CultureInfo.InvariantCulture),
                                              int.Parse(args[2], CultureInfo.InvariantCulture),
                                              int.Parse(args[3], CultureInfo.InvariantCulture));
+                    case "launch": return Launch(args);
+                    case "text": return Text(long.Parse(args[1], CultureInfo.InvariantCulture),
+                                             args.Count > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 4000);
                     default:
                         Console.Error.WriteLine("unknown command: " + cmd);
                         return 2;
@@ -394,6 +782,14 @@ namespace SilentCapture
         }
 
         private static void Emit(Json j) { Console.Out.Write(j.ToString()); Console.Out.Write('\n'); }
+
+        /// <summary>Machine-readable failure, so the caller never has to parse prose.</summary>
+        private static void EmitErr(string msg)
+        {
+            Json j = new Json();
+            j.Bool("ok", false).Str("error", msg);
+            Emit(j);
+        }
 
         private static int Foreground()
         {
@@ -419,6 +815,36 @@ namespace SilentCapture
         {
             Json j = new Json();
             j.Bool("ok", true).Int("pid", pid).IntArray("chain", Native.Chain(pid, 12));
+            Emit(j);
+            return 0;
+        }
+
+        // Read a window's visible text through UI Automation.
+        //
+        // This is the "what does it actually say" half of a capture: a picture tells a
+        // model the layout, but the text tells it what is on screen without having to
+        // read pixels. It never takes the foreground — UIA reads the tree as it is.
+        private static int Text(long hwnd, int maxChars)
+        {
+            Json j = new Json();
+            IntPtr h = new IntPtr(hwnd);
+            if (!Native.IsWindow(h))
+            {
+                j.Bool("ok", false).Str("error", "no such window: " + hwnd);
+                Emit(j);
+                return 2;
+            }
+            int pid = Native.PidOf(h);
+            Native.TextResult r = Native.ReadText(h, maxChars);
+            j.Bool("ok", true)
+             .Int("hwnd", hwnd)
+             .Int("pid", pid)
+             .Str("name", Native.ProcName(pid))
+             .Str("title", Native.TitleOf(h))
+             .Str("text", r.Text)
+             .Int("chars", r.Text == null ? 0 : r.Text.Length)
+             .Int("elements", r.Elements);
+            if (!string.IsNullOrEmpty(r.Error)) j.Str("error", r.Error);
             Emit(j);
             return 0;
         }
@@ -470,6 +896,126 @@ namespace SilentCapture
 
         // A single desktop snapshot: every visible top-level window plus the
         // foreground row. This is the "before" and "after" of the window diff.
+        // Real monitor geometry, one row per display, plus which one is primary.
+        //
+        // The window-diff proof needs this: "outside the screen" used to mean
+        // x <= -10000, but the operator's 2026-12-10 rule is narrower - a window
+        // only counts as acceptable if it sits fully inside the PRIMARY monitor's
+        // work area. A window parked at x = -1286 is on the second monitor, which
+        // is a violation, and the old test called it "offscreen" and therefore fine.
+        //
+        // Coordinates are the same space GetWindowRect returns: physical pixels
+        // when the process is DPI aware. SetProcessDPIAware is called in Main so
+        // both agree; without it a 150% display would report 2560 wide while
+        // window rects came back in 3840-wide physical pixels.
+        //
+        // The report therefore states which ruler it used instead of leaving the
+        // caller to assume. A reader who sees 3840 can trust it; one who sees 2560
+        // knows the number is logical and a window at x=2798 is not out of bounds.
+        private static int Screens()
+        {
+            List<Native.MonitorEntry> mons = Native.EnumMonitors();
+            Json j = new Json();
+            j.Bool("ok", true);
+
+            // Proof that the awareness call actually took effect. On a 150% display
+            // these two disagree only when the process is NOT aware, which is
+            // exactly the case that produced a wrong verdict before.
+            bool aware = IsProcessDpiAwareSafe();
+            int[] caps = Native.PhysicalScreenSize();
+            StringBuilder sb = new StringBuilder();
+            sb.Append('[');
+            int primary = -1;
+            for (int i = 0; i < mons.Count; i++)
+            {
+                Native.MonitorEntry m = mons[i];
+                if (i > 0) sb.Append(',');
+                Json o = new Json();
+                o.Int("index", i)
+                 .Bool("primary", m.Primary)
+                 .Raw("full", "{\"x\":" + m.X + ",\"y\":" + m.Y + ",\"w\":" + m.W + ",\"h\":" + m.H + "}")
+                 .Raw("work", "{\"x\":" + m.WorkX + ",\"y\":" + m.WorkY
+                              + ",\"w\":" + m.WorkW + ",\"h\":" + m.WorkH + "}");
+                sb.Append(o.ToString());
+                if (m.Primary) primary = i;
+            }
+            sb.Append(']');
+            j.Int("primary", primary).Raw("monitors", sb.ToString());
+            // Coordinate space label: "physical" means DPI aware, "logical" means the
+            // OS is scaling our numbers down and every rect comparison is suspect.
+            j.Bool("dpiAware", aware);
+            j.Raw("space", aware ? "\"physical\"" : "\"logical\"");
+            if (caps != null)
+            {
+                j.Raw("deviceCaps", "{\"desktopW\":" + caps[0] + ",\"desktopH\":" + caps[1]
+                                    + ",\"horzRes\":" + caps[2] + ",\"vertRes\":" + caps[3]
+                                    + ",\"logPixelsX\":" + caps[4] + "}");
+            }
+            Emit(j);
+            return 0;
+        }
+
+        // Ask the OS whether we are DPI aware, tolerating very old systems where the
+        // export is missing (it is Windows 7+, but a missing answer must not crash
+        // the whole report).
+        private static bool IsProcessDpiAwareSafe()
+        {
+            try { return Native.EnsureDpiAware(); }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Ask the system which display owns a window, by handle. Exposed to the
+        /// parent so the JS side never has to decide by comparing coordinates - the
+        /// previous rule did that and mis-called a 3840-wide screen "out of bounds
+        /// at 2560".
+        /// </summary>
+        private static int Monitor(string[] args)
+        {
+            if (args.Length < 2) { EmitErr("monitor needs a hwnd"); return 2; }
+            IntPtr hwnd;
+            try { hwnd = new IntPtr(long.Parse(args[1])); }
+            catch { EmitErr("bad hwnd: " + args[1]); return 2; }
+
+            Json j = new Json();
+            bool alive = Native.IsWindowSafe(hwnd);
+            j.Bool("ok", true).Bool("alive", alive);
+
+            Native.MonitorEntry? m = alive ? Native.MonitorOfWindow(hwnd) : null;
+            if (m == null)
+            {
+                j.Bool("answered", false);
+                Emit(j);
+                return 0;
+            }
+            Native.MonitorEntry v = m.Value;
+            j.Bool("answered", true)
+             .Bool("primary", v.Primary)
+             .Raw("full", "{\"x\":" + v.X + ",\"y\":" + v.Y + ",\"w\":" + v.W + ",\"h\":" + v.H + "}")
+             .Raw("work", "{\"x\":" + v.WorkX + ",\"y\":" + v.WorkY
+                          + ",\"w\":" + v.WorkW + ",\"h\":" + v.WorkH + "}")
+             .Bool("dpiAware", IsProcessDpiAwareSafe());
+            // Cross-check the window-handle answer with the point answer at the
+            // window's own centre. They disagree only when the window straddles two
+            // displays, which is itself worth reporting.
+            Native.RECT r;
+            if (Native.TryGetWindowRect(hwnd, out r))
+            {
+                int cx = (r.Left + r.Right) / 2;
+                int cy = (r.Top + r.Bottom) / 2;
+                Native.MonitorEntry? pm = Native.MonitorOfPoint(cx, cy);
+                if (pm != null)
+                {
+                    Native.MonitorEntry pv = pm.Value;
+                    j.Bool("centerAgrees", pv.Primary == v.Primary && pv.X == v.X && pv.Y == v.Y);
+                }
+                j.Raw("rect", "{\"x\":" + r.Left + ",\"y\":" + r.Top
+                              + ",\"w\":" + (r.Right - r.Left) + ",\"h\":" + (r.Bottom - r.Top) + "}");
+            }
+            Emit(j);
+            return 0;
+        }
+
         private static int Top()
         {
             List<Native.WinEntry> list = Native.SnapshotVisible();
@@ -601,6 +1147,242 @@ namespace SilentCapture
 
         // Set by the stdin reader thread when the parent closes the pipe.
         private static volatile bool volatileStop;
+
+        // launch <exe> <workdir> <waitMs> [--visible] [--json-args <json array>] -- <target args...>
+        //
+        // Starts a GUI program on a desktop the user is not looking at, so its window
+        // can never appear on screen, enter the taskbar, show in Alt-Tab, or take the
+        // foreground. Reports the desktop it used, the pid, the exit code, and - the
+        // load-bearing part - proof that the user's desktop did not change.
+        //
+        // The whole point is that this is not a capture. Capturing a visible window and
+        // hiding it afterwards is what an agent does when it has no choice; launching
+        // somewhere invisible is what it should have been doing from the start.
+        private static int Launch(List<string> args)
+        {
+            if (args.Count < 4)
+            {
+                Console.Error.WriteLine("usage: agent launch <exe> <workdir> <waitMs> [--visible] [--] [args...]");
+                return 2;
+            }
+
+            string exe = args[1];
+            string workDir = args[2];
+            int waitMs = int.Parse(args[3], CultureInfo.InvariantCulture);
+
+            bool visible = false;
+            int i = 4;
+            for (; i < args.Count; i++)
+            {
+                if (args[i] == "--visible") { visible = true; continue; }
+                if (args[i] == "--") { i++; break; }
+                break;
+            }
+            List<string> target = new List<string>();
+            for (; i < args.Count; i++) target.Add(args[i]);
+
+            // Quote only when the argument needs it. A path ending in a backslash followed
+            // by a closing quote is a literal quote to CommandLineToArgvW - the exact bug
+            // that made Qt capture silently write nothing for hours.
+            StringBuilder cmd = new StringBuilder();
+            cmd.Append(Quote(exe));
+            foreach (string t in target) cmd.Append(' ').Append(Quote(t));
+
+            List<Native.WinEntry> before = Native.SnapshotVisible();
+            IntPtr fgBefore = Native.GetForegroundWindow();
+            int fgBeforePid = Native.PidOf(fgBefore);
+
+            string desktop, err;
+            IntPtr job, hProc, hDesk;
+            int pid = Launcher.Start(exe, cmd.ToString(), workDir, visible, out desktop, out err, out job, out hProc, out hDesk);
+
+            Json j = new Json();
+            if (pid == 0)
+            {
+                j.Bool("ok", false).Str("error", err).Str("commandLine", cmd.ToString());
+                Emit(j);
+                return 4;
+            }
+
+            j.Bool("ok", true)
+             .Int("pid", pid)
+             .Str("exe", exe)
+             .Str("commandLine", cmd.ToString())
+             .Str("desktop", desktop)
+             .Bool("privateDesktop", !visible)
+             .Bool("jobObject", job != IntPtr.Zero)
+             .Str("inputDesktop", Launcher.InputDesktopName());
+
+            // While the target runs, watch what the user would actually experience.
+            //
+            // Sampled continuously, not compared before/after. Two measured reasons:
+            //   - a target that is still running when the wait expires gets killed, and
+            //     its window is gone by the time the closing snapshot is taken, so a
+            //     before/after diff reports zero and the run looks clean when it was not;
+            //   - unrelated programs open and close windows of their own during the run
+            //     (measured: the Sogou input method raised a window mid-test and a naive
+            //     diff attributed it to us). Only windows whose process chain reaches
+            //     our launched pid count as ours.
+            int maxSeen = 0;
+            bool everOnUserDesktop = false;
+            long started = Environment.TickCount;
+            bool timedOut = false;
+            int exitCode = 0;
+
+            HashSet<long> beforeIds = new HashSet<long>();
+            foreach (Native.WinEntry e in before) beforeIds.Add(e.Hwnd.ToInt64());
+
+            Dictionary<long, Native.WinEntry> oursOnScreen = new Dictionary<long, Native.WinEntry>();
+            int maxVisible = 0;
+            long maxVisibleAt = 0;
+
+            if (waitMs > 0)
+            {
+                const int slice = 100;
+                int waited = 0;
+                while (waited < waitMs)
+                {
+                    int step = Math.Min(slice, waitMs - waited);
+                    exitCode = Launcher.WaitExit(hProc, step, out timedOut);
+                    if (!timedOut) break;
+                    waited += step;
+                    maxSeen = Math.Max(maxSeen, Launcher.JobProcessCount(job));
+                    if (!visible && Launcher.InputDesktopName() == desktop) everOnUserDesktop = true;
+
+                    // Mid-run sample: which newly appeared visible windows belong to us.
+                    List<Native.WinEntry> now = Native.SnapshotVisible();
+                    int mine = 0;
+                    foreach (Native.WinEntry e in now)
+                    {
+                        if (beforeIds.Contains(e.Hwnd.ToInt64())) continue;
+                        if (!IsOurs(e.Pid, pid)) continue;
+                        mine++;
+                        if (!oursOnScreen.ContainsKey(e.Hwnd.ToInt64()))
+                        {
+                            oursOnScreen[e.Hwnd.ToInt64()] = e;
+                            maxVisibleAt = (long)(Environment.TickCount - started);
+                        }
+                    }
+                    if (mine > maxVisible) maxVisible = mine;
+                }
+            }
+
+            int elapsed = (int)(Environment.TickCount - started);
+
+            // Whatever happened, the job is terminated before we report: an orphaned
+            // helper process left behind is the failure mode that bites later, in a
+            // different conversation, with no trace back to this run.
+            if (timedOut) Launcher.KillTree(job);
+            Thread.Sleep(80);
+
+            IntPtr fgAfter = Native.GetForegroundWindow();
+            int fgAfterPid = Native.PidOf(fgAfter);
+            bool fgChanged = fgAfterPid != fgBeforePid;
+            bool weTookForeground = IsOurs(fgAfterPid, pid);
+
+            List<Native.WinEntry> added = new List<Native.WinEntry>(oursOnScreen.Values);
+
+            j.Bool("timedOut", timedOut)
+             .Int("exitCode", exitCode)
+             .Int("elapsedMs", elapsed)
+             .Int("peakProcesses", maxSeen)
+             .Bool("desktopBecameInput", everOnUserDesktop)
+             .Int("windowsBefore", before.Count)
+             .Int("windowsAfter", Native.SnapshotVisible().Count)
+             .Int("addedOnScreen", (long)added.Count)
+             .Raw("addedWindows", Native.SnapshotJson(added))
+             .Int("fgBeforePid", fgBeforePid)
+             .Str("fgBeforeName", Native.ProcName(fgBeforePid))
+             .Int("fgAfterPid", fgAfterPid)
+             .Str("fgAfterName", Native.ProcName(fgAfterPid))
+             .Bool("stoleForeground", weTookForeground)
+             .Raw("fgAfterChain", ChainJson(fgAfterPid));
+
+            // One sentence an agent (or a human) can act on without parsing numbers.
+            string verdict;
+            if (visible)
+            {
+                verdict = added.Count > 0
+                    ? "反向验证：本次故意在用户桌面上启动，" + added.Count + " 个窗口出现在屏幕上 —— 检测有效"
+                    : "反向验证失效：这次故意可见启动，却没有观察到新窗口，检测本身不可信";
+            }
+            else if (added.Count == 0 && !weTookForeground && !fgChanged)
+            {
+                verdict = "目标在私密桌面 " + desktop + " 上运行，用户桌面窗口 " + before.Count + "→" + Native.SnapshotVisible().Count + "，前台未变（" + Native.ProcName(fgBeforePid) + "）";
+            }
+            else if (added.Count == 0 && !weTookForeground)
+            {
+                verdict = "无我方窗口进入屏幕；前台由 " + Native.ProcName(fgBeforePid) + " 变为 " + Native.ProcName(fgAfterPid) + "，归属链不含目标 pid，判定为外部切换";
+            }
+            else
+            {
+                verdict = "违规：" + added.Count + " 个窗口出现在用户桌面" + (weTookForeground ? "，且目标进程抢走了前台 " + ProcNameFor(fgAfterPid) : "");
+            }
+            j.Str("verdict", verdict);
+
+            Launcher.CloseAll(job, hProc, hDesk);
+            Emit(j);
+            return weTookForeground || (added.Count > 0 && !visible) ? 5 : 0;
+        }
+
+        // Does this pid belong to the process tree we launched? Walks ParentProcessId
+        // up to 12 levels and compares against the launched pid. Without this the diff
+        // blames us for whatever else happened to open a window during the run -
+        // measured: the Sogou input method raised a window mid-test and a naive
+        // before/after diff reported it as our leak.
+        private static bool IsOurs(int candidate, int ourRoot)
+        {
+            if (candidate <= 0 || ourRoot <= 0) return false;
+            if (candidate == ourRoot) return true;
+            int[] chain = Native.Chain(candidate, 12);
+            foreach (int p in chain) if (p == ourRoot) return true;
+            return false;
+        }
+
+        private static string ProcNameFor(int pid) { return Native.ProcName(pid); }
+
+        // Quote an argument for CommandLineToArgvW. No quoting when it has neither a
+        // space nor a tab - a trailing backslash right before a closing quote would
+        // escape that quote and corrupt the argument.
+        private static string Quote(string s)
+        {
+            if (s.Length == 0) return "\"\"";
+            bool needs = false;
+            foreach (char c in s) if (c == ' ' || c == '\t') { needs = true; break; }
+            if (!needs) return s;
+            StringBuilder o = new StringBuilder(s.Length + 8);
+            o.Append('"');
+            for (int k = 0; k < s.Length; k++)
+            {
+                if (s[k] == '"') o.Append('\\').Append('"');
+                else if (s[k] == '\\')
+                {
+                    int run = 0;
+                    while (k < s.Length && s[k] == '\\') { run++; k++; }
+                    k--;
+                    if (k + 1 == s.Length) o.Append('\\', run * 2);
+                    else if (s[k + 1] == '"') o.Append('\\', run * 2 + 1);
+                    else o.Append('\\', run);
+                }
+                else o.Append(s[k]);
+            }
+            o.Append('"');
+            return o.ToString();
+        }
+
+        private static string ChainJson(int pid)
+        {
+            int[] chain = Native.Chain(pid, 12);
+            StringBuilder o = new StringBuilder("[");
+            for (int k = 0; k < chain.Length; k++)
+            {
+                if (k > 0) o.Append(',');
+                o.Append(chain[k].ToString(CultureInfo.InvariantCulture));
+            }
+            o.Append(']');
+            return o.ToString();
+        }
+
 
         // Move just the position (never the size), never activating. Used both to push
         // a freshly started native window off-screen and to put it back.

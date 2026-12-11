@@ -89,6 +89,18 @@ const SUITES = [
     // 26 个对抗样本：两轮外部复核发现的每一种绕过，都是纯字符串测试
   },
   {
+    name: 'pngsample',
+    label: 'tests/png-sample.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'png-sample.test.mjs')],
+    // 纯计算：自己造的 PNG 喂给解码器，验空帧判据。不读桌面、不起进程
+  },
+  {
+    name: 'targets',
+    label: 'tests/targets.test.mjs',
+    argv: [path.join(ROOT, 'tests', 'targets.test.mjs')],
+    // 纯函数断言：候选筛选与路线推断，用假窗口数据，不读真实桌面
+  },
+  {
     name: 'negative',
     label: 'tests/verify-negative.test.mjs',
     argv: [path.join(ROOT, 'tests', 'verify-negative.test.mjs')],

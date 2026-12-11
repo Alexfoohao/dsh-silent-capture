@@ -209,6 +209,48 @@ test('electron 路线收尾必须杀整棵进程树，不能只 kill 父进程',
   )
 })
 
+test('qt.ps1 不许在目标写出图之前就涂透明（会把图弄淡）', () => {
+  // 实测依据：同一目标同一时刻，
+  //   先涂透明再抓  40,882 B  58 色
+  //   不涂透明直接抓 98,060 B 141 色
+  // 两者 91% 像素位置相同，差的是每个像素的亮度 —— 图是灰的，不是空的，
+  // 所以「出图了」这个判据发现不了它。只能靠这条测试守着。
+  const src = readFileSync(QT_PS1, 'utf8')
+  // 涂透明的调用必须出现在「见到新图」那段之后，而不是无条件跟在他 windows 后面
+  const dimAt = src.indexOf('$dimmedDone = $true')
+  assert.ok(dimAt > 0, 'qt.ps1 必须有一个明确的「见到图才涂透明」的时刻')
+  const guard = src.slice(Math.max(0, dimAt - 800), dimAt)
+  assert.match(guard, /\$nowImgs\.Count -gt 0/, '涂透明必须由「本轮有新 png」触发，不能无条件执行')
+})
+
+test('qt.ps1 必须如实报出窗口可见时长，不许写成 0', () => {
+  const src = readFileSync(QT_PS1, 'utf8')
+  assert.match(src, /exposureMs/, 'qt.ps1 必须输出 exposureMs')
+  assert.match(src, /exposureNote/, 'qt.ps1 必须用人话说明这段时长的来历')
+  // 等目标写完图才藏，可见时长必然大于 0。把 17ms 写成 0 就是撒谎。
+  assert.match(src, /等目标写完图才藏/, '必须写明为什么要等')
+})
+test('qt.ps1 的 JSON 输出必须是 UTF-8（否则中文路径被程序调用时变乱码）', () => {
+  // 实测：PowerShell 5.1 默认按控制台代码页（本机 936/GBK）写 stdout。
+  // 调用方是 Node 的 execFile，按 UTF-8 解码，于是「项目」被读成「��Ŀ」。
+  // 拿乱码路径 statSync 必然抛错 —— 图明明在盘上，却被判成「目标没出图」。
+  // 在控制台里手跑不会出现（编码链碰巧对上），只有被程序调用才暴露。
+  const src = readFileSync(QT_PS1, 'utf8')
+  const setAt = src.indexOf('[Console]::OutputEncoding')
+  assert.ok(setAt > 0, 'qt.ps1 必须显式设 [Console]::OutputEncoding 为 UTF-8')
+  const jsonAt = src.indexOf('ConvertTo-Json')
+  assert.ok(jsonAt > setAt, '输出编码必须在序列化之前设好，否则那行 JSON 已经写出去了')
+  assert.match(src.slice(setAt, setAt + 200), /UTF8Encoding/, '必须设成 UTF8Encoding，不是默认代码页')
+})
+
+test('qt.ps1 抢前台兜底必须真的还回去，不许只记账', () => {
+  // 实测：宿主调用时报目标进程占前台 251ms。qt.ps1 自己的 40ms 轮询没抓到
+  // （251ms 太短，落在采样间隙），上层的时间线（250ms 采样 + 前台事件钩子）抓到了。
+  // 两层灵敏度不同，这个差距如实存在，但「抓到之后要做什么」必须写死。
+  const src = readFileSync(QT_PS1, 'utf8')
+  assert.match(src, /ForceForeground/, '必须真调 SetForegroundWindow 还回去')
+  assert.match(src, /if \(\$stole -and -not \$restoredFg\) \{ exit 3 \}/, '还原失败必须以 exit 3 退出，不许瞒')
+})
 test('package.json 的 files 清单覆盖全部运行时模块', () => {
   const pkg = JSON.parse(readFileSync(PKG, 'utf8'))
   assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0)
