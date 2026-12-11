@@ -52,13 +52,14 @@ silent_launch({ executablePath: 'C:\\app\\app.exe', args: ['--dev'], waitMs: 500
 
 ## 装哪个版本
 
-**新装用 0.2.3。** 0.1.0 是早期版本，缺三重叠证据（无窗口集 diff、无时间线）、
+**新装用 0.2.4。** 0.1.0 是早期版本，缺三重叠证据（无窗口集 diff、无时间线）、
 sidecar 会落窗口标题与本机绝对路径、原生助手也不含前台事件钩子。它留在索引里只为
 让已装 0.1.0 的用户能正常更新，不是给新用户装的。
 
 | 版本 | 装在什么时候 | 主要差别 |
 |---|---|---|
-| 0.2.3 | 现在新装 | `silent_launch` 的 `keepAlive` 真能留住进程；补 already-running 守卫；`silent_screenshot_targets` 能按桌面名看私密桌面；Qt 抓图改走私密桌面（不再有可见时长） |
+| 0.2.4 | 现在新装 | `silent_launch` 的 `keepAlive` 默认留住目标，显式传 `false` 才到点收工；新增 `mydesktop` 子命令（进程查出自己被绑在哪张桌面）；修 `windows` 不带进程号时抛异常；原生助手 37,376 B |
+| 0.2.3 | 0.2.4 之前 | `silent_launch` 的 `keepAlive` 真能留住进程；补 already-running 守卫；`silent_screenshot_targets` 能按桌面名看私密桌面；Qt 抓图改走私密桌面（不再有可见时长） |
 | 0.2.2 | 0.2.3 之前 | 新增 `silent_launch`：GUI 程序跑在本次专属私密桌面上，窗口从不出现；修正脱敏范围 |
 | 0.2.1 | 0.2.2 之前 | 三重叠证据、sidecar 只留文件名与机器哈希、原生助手带前台事件钩子 |
 | 0.2.0 | 0.2.1 之前 | 三重叠证据，但 sidecar 落窗口标题与绝对路径 |
