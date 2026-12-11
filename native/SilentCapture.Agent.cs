@@ -54,6 +54,10 @@ namespace SilentCapture
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(int a, int b, bool f);
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern IntPtr OpenDesktopW(string name, uint flags, bool inherit, uint access);
+        [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesk);
+        [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(IntPtr hDesk, EnumProc cb, IntPtr p);
         [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax,
             IntPtr hmodWinEventProc, WinEventProc lpfnWinEventProc, int idProcess, int idThread, uint dwFlags);
         [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
@@ -161,6 +165,9 @@ namespace SilentCapture
         // MONITORINFOF_PRIMARY
         private const uint MONITOR_PRIMARY = 0x00000001;
         private const uint MONITOR_DEFAULTTONEAREST = 2;
+        // Enough to enumerate a desktop's windows; anything wider needs a permission the
+        // agent has no reason to hold.
+        private const uint DESKTOP_READOBJECTS = 0x0001;
 
         /// <summary>
         /// Ask the system which monitor owns a window. Returns null when the answer
@@ -325,6 +332,49 @@ namespace SilentCapture
                 return true;
             }, IntPtr.Zero);
             return list;
+        }
+
+        /// <summary>
+        /// Visible top-level windows of a named desktop.
+        ///
+        /// EnumWindows only walks the calling thread's own desktop, so a target started on
+        /// a private desktop is invisible to it - which is exactly right for the "did
+        /// anything appear on the user's screen" check, and exactly wrong for "find the
+        /// window I just launched". This is the other half: open the desktop by name and
+        /// walk it with EnumDesktopWindows.
+        ///
+        /// Returns null when the desktop cannot be opened, so callers can tell "no windows"
+        /// apart from "I could not look".
+        /// </summary>
+        public static List<WinEntry> SnapshotDesktop(string desktopName)
+        {
+            if (string.IsNullOrEmpty(desktopName)) return null;
+            IntPtr hDesk = OpenDesktopW(desktopName, 0, false, DESKTOP_READOBJECTS);
+            if (hDesk == IntPtr.Zero) return null;
+            try
+            {
+                List<WinEntry> list = new List<WinEntry>();
+                EnumDesktopWindows(hDesk, delegate(IntPtr h, IntPtr p)
+                {
+                    if (!IsWindow(h)) return true;
+                    if (!IsWindowVisible(h)) return true;
+                    RECT r = new RECT();
+                    if (!GetWindowRect(h, out r)) return true;
+                    WinEntry e = new WinEntry();
+                    e.Hwnd = h;
+                    e.Pid = PidOf(h);
+                    e.Class = ClassOf(h);
+                    e.Title = TitleOf(h);
+                    e.X = r.Left; e.Y = r.Top;
+                    e.W = r.Right - r.Left; e.H = r.Bottom - r.Top;
+                    e.Visible = true;
+                    e.Minimized = IsIconic(h);
+                    list.Add(e);
+                    return true;
+                }, IntPtr.Zero);
+                return list;
+            }
+            finally { CloseDesktop(hDesk); }
         }
 
         public static string SnapshotJson(List<WinEntry> list)
@@ -745,7 +795,7 @@ namespace SilentCapture
 
             List<string> args = new List<string>();
             foreach (string a in rawArgs) if (a != "--json") args.Add(a);
-            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|move|top|watch|screens|monitor|launch> [args]"); return 2; }
+            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|desktop|move|top|watch|screens|monitor|launch> [args]"); return 2; }
 
             string cmd = args[0].ToLowerInvariant();
             try
@@ -756,6 +806,7 @@ namespace SilentCapture
                     case "chain": return Chain(int.Parse(args[1], CultureInfo.InvariantCulture));
                     case "restore": return Restore(long.Parse(args[1], CultureInfo.InvariantCulture));
                     case "windows": return Windows(int.Parse(args[1], CultureInfo.InvariantCulture));
+                    case "desktop": return Desktop(args.Count > 1 ? args[1] : "Default");
                     case "top": return Top();
                     case "screens": return Screens();
                     case "monitor": return Monitor(args.ToArray());
@@ -898,6 +949,35 @@ namespace SilentCapture
             j.Bool("ok", true).Int("pid", pid).Raw("windows", "[" + items + "]");
             Emit(j);
             return count > 0 ? 0 : 2;
+        }
+
+        // Visible top-level windows of a named desktop.
+        //
+        // The capture tools only ever looked at the input desktop, which is right for
+        // proving "nothing appeared on the user's screen" but leaves a hole: a target
+        // started on a private desktop is invisible to every finder, so "start it, find
+        // it, capture it" breaks in the middle. This answers the other question.
+        //
+        // ok=false when the desktop cannot be opened (gone, or no access) - the caller
+        // must be able to tell "no windows" from "I could not look".
+        private static int Desktop(string name)
+        {
+            List<Native.WinEntry> list = Native.SnapshotDesktop(name);
+            if (list == null)
+            {
+                Json bad = new Json();
+                bad.Bool("ok", false).Str("desktop", name)
+                   .Str("error", "could not open desktop \"" + name + "\" for reading");
+                Emit(bad);
+                return 2;
+            }
+            Json j = new Json();
+            j.Bool("ok", true)
+             .Str("desktop", name)
+             .Int("count", list.Count)
+             .Raw("windows", Native.SnapshotJson(list));
+            Emit(j);
+            return 0;
         }
 
         // A single desktop snapshot: every visible top-level window plus the

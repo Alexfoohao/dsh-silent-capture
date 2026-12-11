@@ -1,0 +1,39 @@
+feat(targets): 私密桌面上的窗口现在找得到，起→找→抓不再断链
+
+silent_launch 把目标放在自己那张私密桌面上，但找窗口一直走 EnumWindows ——
+那只枚举调用线程所在的桌面。于是目标明明在跑，silent_screenshot_targets
+一个窗口都返回不了，「启动 → 查找 → 抓取」断在中间。这一批补上另一半。
+
+原生助手：
+
+- 新增 SnapshotDesktop(name)：OpenDesktopW + EnumDesktopWindows + CloseDesktop。
+  枚举范围只给 DESKTOP_READOBJECTS（能看就够，不需要更宽）。
+- 新增 desktop 子命令。打不开桌面时 ok=false + 原因，退出码 2，让调用方
+  分得清「桌面上没有窗口」和「我根本看不了」。
+
+插件层：
+
+- evidence.snapshotWindows(desktop = null) 支持指名桌面，默认仍只看用户桌面
+  （那是「屏幕上多了什么」这条判据的基础，不能改）。
+- 新增 runAgentAllowNo：退出码 2 带 JSON 体是正常答案，execFileSync 会把它
+  变成异常并把 body 丢掉，那样「干净的没有」就成了崩溃。
+- silent_screenshot_targets 新增 desktop 参数；打不开时明确报错，不静默返回空表。
+
+实测（2026-12-11，夹具 window-fixture.exe，私密桌面 SCDesk_7948_...）：
+
+  启动: pid=52732  stillRunning=true  addedOnScreen=0  stoleForeground=false
+        用户桌面 40->40
+  按桌面名: available=true count=3
+    我方: WindowsForms10... 450,450 960x630 title="起找抓链路"
+  插件推断: 3 个窗口里筛出 1 个目标
+  用户桌面: count=40，其中我方 pid 的 0 个
+  收尾后私密桌面: available=false（随进程消失）
+
+测试：新增两条守门用例，源码与安装副本都是 9 条全过、0 跳过。
+
+文档：
+
+- README 已知限制补一条「私密桌面上的窗口要指名桌面才看得见」，并把后面
+  的编号顺延（原来 5 出现两次）。
+- .commitmsg.txt 是写提交信息用的临时文件，此前被误提交，从索引移除并
+  加进 .gitignore。它不在 package.json 的 files 清单里，从来没进过发布包。

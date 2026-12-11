@@ -1105,6 +1105,13 @@ export function apply(ctx, config = {}) {
           type: 'boolean',
           description: 'Also list minimized windows. Default false — they have no drawable frame.',
         },
+        desktop: {
+          type: 'string',
+          description: 'Look at this Windows desktop by name instead of the user\'s own. Use the '
+            + '`desktop` field that silent_launch returned: a target started on its private desktop is '
+            + 'invisible to the normal listing, so this is how you find the window you just launched. '
+            + 'Measured: the launched window is found here and does not appear in the default listing.',
+        },
         limit: {
           type: 'integer',
           description: 'Cap on how many targets to return. Default 20.',
@@ -1163,9 +1170,19 @@ export function apply(ctx, config = {}) {
     timeoutMs: 25000,
     isConcurrencySafe: () => true,
     execute(args = {}) {
-      const snap = snapshotWindows()
+      const snap = snapshotWindows(args.desktop ? String(args.desktop) : null)
       if (!snap || !Array.isArray(snap.windows)) {
         throw new Error('could not enumerate windows on this machine')
+      }
+      if (snap.available === false) {
+        // 指名桌面却打不开时，必须说清是「桌面不在」还是「枚举失败」，
+        // 否则调用方会以为那个私密桌面上真的什么都没有。
+        throw new Error(
+          args.desktop
+            ? `could not read desktop "${args.desktop}": ${snap.error || 'unknown'}. `
+              + 'A private desktop only exists while the process that created it is alive.'
+            : `could not enumerate windows: ${snap.error || 'unknown'}`,
+        )
       }
       let targets = pickTargets(snap.windows, {
         includeMinimized: Boolean(args.includeMinimized),

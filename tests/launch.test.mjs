@@ -199,3 +199,53 @@ test('already-running 守卫能认出同镜像名进程', async () => {
   assert.ok(self.length > 0, '认不出正在运行的 node：守卫等于没装')
   assert.ok(self.some((p) => p.pid === process.pid), '至少要认出当前进程自己的 pid')
 })
+
+// ---- 私密桌面的窗口可见性（P0-2 断链）--------------------------------------
+//
+// silent_launch 把目标放在私密桌面，但枚举窗口一直用 EnumWindows，那只走调用
+// 线程自己所在桌面 —— 于是「起 → 找 → 抓」断在中间：目标明明在跑，targets
+// 却一个窗口都看不到。这边守的是补上 EnumDesktopWindows 之后那半边。
+//
+// 实测（2026-12-11）：
+//   按桌面名枚举 → ok=true count=3，其中我方主窗 960x630 title="起找抓链路"
+//   用户桌面     → count=40，其中我方 pid 的 0 个
+//   进程退出后   → available=false（桌面随创建者消失）
+
+test('按桌面名能枚举到私密桌面上的窗口，且用户桌面上没有它', { skip: !haveAgent && 'no native launcher here' }, async () => {
+  const ev = await import('file:///' + path.join(ROOT, 'lib', 'evidence.js').replace(/\\/g, '/'))
+  const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
+
+  const r = await launchHidden({
+    executablePath: FIXTURE,
+    args: ['桌面可见性用例'],
+    waitMs: 1800,
+    keepAlive: true,
+  })
+  try {
+    await sleep(250)
+
+    const priv = ev.snapshotWindows(r.desktop)
+    assert.equal(priv.available, true, `私密桌面 ${r.desktop} 应该打得开，否则这个功能等于没做`)
+    const mine = (priv.windows || []).filter((w) => w.pid === r.pid)
+    assert.ok(mine.length > 0, '私密桌面上找不到我方窗口：起 → 找 这条链又断了')
+
+    // 用户桌面必须没有它 —— 这两条要同时成立才算「看得见自己、看不见用户」
+    const def = ev.snapshotWindows()
+    const leaked = (def.windows || []).filter((w) => w.pid === r.pid)
+    assert.equal(leaked.length, 0, '我方窗口出现在用户桌面上，这是泄漏')
+  } finally {
+    try { process.kill(r.pid) } catch {}
+    await sleep(400)
+  }
+
+  // 桌面随创建者一起消失：进程没了还打得开，说明有残留桌面
+  const gone = ev.snapshotWindows(r.desktop)
+  assert.equal(gone.available, false, '进程退出后私密桌面应当消失')
+})
+
+test('不存在的桌面名：如实报打不开，不说成「没有窗口」', { skip: !haveAgent && 'no native launcher here' }, async () => {
+  const ev = await import('file:///' + path.join(ROOT, 'lib', 'evidence.js').replace(/\\/g, '/'))
+  const bad = ev.snapshotWindows('NoSuchDesktopDefinitely_xyzzy')
+  assert.equal(bad.available, false, '打不开的桌面不能报成 available=true')
+  assert.ok(bad.error && bad.error.length > 0, '必须给出原因，否则调用方分不清「空」和「看不了」')
+})

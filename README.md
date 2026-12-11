@@ -294,55 +294,60 @@ silent_screenshot({
    实测：窗口从首次出现到涂透明共可见 **845 ms**，全程 `stoleForeground=false`。
    所以它是「短暂可见、不抢前台」，不是「从未出现」。要一像素都不出现，
    应改用网页或 Electron 路线，或等 Qt 路线重建在私密桌面之上。
-4. **前台自检依赖 `bin/silent-capture-agent.exe`**（随插件分发，Windows）。
+4. **私密桌面上的窗口要指名桌面才看得见。** `silent_screenshot_targets` 默认只列
+   用户桌面（那是「屏幕上多了什么」这条判据的基础，不能改）。`silent_launch` 起的
+   目标在自己那张私密桌面上，普通枚举看不到它 —— 把返回里的 `desktop` 传给
+   `silent_screenshot_targets` 的 `desktop` 参数才找得到。桌面随创建它的进程一起
+   消失，进程没了再查会如实报 `available=false`，不会说成「没有窗口」。
+5. **前台自检依赖 `bin/silent-capture-agent.exe`**（随插件分发，Windows）。
    缺了它 `attributable=false`，工具会如实说「无法自证」，不会说「没打扰」。
-5. **`ELECTRON_RUN_AS_NODE=1` 会让 Electron 路线静默失效。** 有这个变量时
+6. **`ELECTRON_RUN_AS_NODE=1` 会让 Electron 路线静默失效。** 有这个变量时
    `electron.exe` 退化成普通 node，`require('electron')` 永远拿不到。插件起进程前
    会显式删掉它。
-6. **`NODE_OPTIONS=--require` 里路径必须用正斜杠。** 反斜杠会被当转义符吃掉，
+7. **`NODE_OPTIONS=--require` 里路径必须用正斜杠。** 反斜杠会被当转义符吃掉，
    报 `Cannot find module 'H:AppsDeepseek...'`。插件内部已转。
-7. **只支持 Windows。** 前台自检、私密桌面（`CreateDesktopW`）、窗口定位都是 Win32 API。
+8. **只支持 Windows。** 前台自检、私密桌面（`CreateDesktopW`）、窗口定位都是 Win32 API。
    非 Windows 上 `silent_screenshot_capabilities` 会如实报不可用。
-8. **网页路线需要系统装有 Chromium 内核浏览器**（Chrome 或 Edge）。
+9. **网页路线需要系统装有 Chromium 内核浏览器**（Chrome 或 Edge）。
    不捆绑浏览器——装插件不该顺带装几百 MB。可用 `DSH_SILENT_CAPTURE_BROWSER` 指定。
-9. **`index.js` 不得 import `@deepseek-ai/*`。** profile 插件的 peer 依赖解析不到，
+10. **`index.js` 不得 import `@deepseek-ai/*`。** profile 插件的 peer 依赖解析不到，
    见上面「两个装不上的坑」。加依赖前先想清楚，改成纯对象注册。
-10. **Qt 路线跑完窗口位置还原可能返回 `false`**，因为 Qt 的辅助窗口
+11. **Qt 路线跑完窗口位置还原可能返回 `false`**，因为 Qt 的辅助窗口
     （`Qt683ScreenChangeObserverWindow`）在目标退出前先自己关了。
     这不是失败：目标已经 `exit 0`，主窗口随进程消失，位置还原自然无从谈起。
     返回里会带 `备注 some windows had already closed before position restore`。
-11. **`waitForSelector` 在 `actions` 之后解析，不是之前。** 它描述的是「动作做完后
+12. **`waitForSelector` 在 `actions` 之后解析，不是之前。** 它描述的是「动作做完后
     应该出现什么」。放在动作之前会去等一个还没被点击创建的元素，必然超时
     （30s 后在这一点上踩过）。
-12. **移动端仿真下 `innerWidth` 可能是 980 而不是你给的宽度。** 页面没有
+13. **移动端仿真下 `innerWidth` 可能是 980 而不是你给的宽度。** 页面没有
     `<meta name="viewport">` 时，Chrome 按移动端规则回落到 980px 布局宽再整体缩放 ——
     真机同样如此，不是缺陷。想要精确 390 就得页面自己声明 viewport。
-13. **`emulation.headers` 在宿主的 schema 校验器里只能写 `additionalProperties: true`。**
+14. **`emulation.headers` 在宿主的 schema 校验器里只能写 `additionalProperties: true`。**
     写 `{type:'string'}` 会被宿主拒绝：
     `unsupported JSON schema: ...must be a boolean`。
-14. **`actions` 里的选择器找不到就报错，不静默跳过。** 静默跳过会让 Bot 以为
+15. **`actions` 里的选择器找不到就报错，不静默跳过。** 静默跳过会让 Bot 以为
     「点过了」，实际什么都没发生 —— 那种假成功比失败更难查。
-15. **Qt 目标不出图时插件会报错，不会给你一张旧图。** `outDir` 里如果有以前抓的
+16. **Qt 目标不出图时插件会报错，不会给你一张旧图。** `outDir` 里如果有以前抓的
     png，插件按「启动前基线 + 本次时间窗」两重过滤，只认本轮新产出的。
     这条是修出来的：以前目标没出图，插件会把目录里最新的旧 png 当结果返回，
     等于编造了一次成功抓图。
-16. **`--grab-prefix` 一类的目录参数，插件会自动补结尾分隔符。** 目标的 prefix
+17. **`--grab-prefix` 一类的目录参数，插件会自动补结尾分隔符。** 目标的 prefix
     通常是字符串拼接用的，不带分隔符就会把文件名拼到**父目录**去：传
     `...\.shots` 得到 `...\.shotsmain.png`，插件在 `.shots` 里找不到图，
     就误报「目标没出图」。实测只补一个反斜杠就正常出图。
     已经以分隔符结尾的不动；像文件前缀（`shot-`、`shot.png`）的也不动。
-17. **`package.json` 绝对不许带 BOM。** 宿主 JSON 解析器会报
+18. **`package.json` 绝对不许带 BOM。** 宿主 JSON 解析器会报
     `Unexpected token '\ufeff'`，插件变成 `availability:"missing"`、`rows:[]`，
     工具从会话里静默消失（重启后必现，且错误信息完全指不到 BOM）。
     `qt.ps1` 反过来必须带 BOM，否则 PowerShell 5.1 按 ANSI 读中文注释。
     这两条都有测试守着。
-18. **目标刚退出那一刻可能读不到前台**（`pid=0`）。此时 `attributable=false`、
+19. **目标刚退出那一刻可能读不到前台**（`pid=0`）。此时 `attributable=false`、
     结论写「无法自证：no foreground window at sample time」，**不会被说成**
     「别人切走的」。三态而非两态：没抢 / 抢了 / 没读到，后者原样说出来。
-19. **证据 sidecar 不记机器名，只记机器名的短哈希。** 字段是 `machine`
+20. **证据 sidecar 不记机器名，只记机器名的短哈希。** 字段是 `machine`
     （`COMPUTERNAME` 的 sha256 前 12 位），不是 `host`。这样还能判断「两次抓图是
     不是同一台机器」，但整份贴出去也读不出机器叫什么。
-20. **`tests/load.test.mjs` 不写死任何机器路径。** 宿主校验器靠四级查找现找：
+21. **`tests/load.test.mjs` 不写死任何机器路径。** 宿主校验器靠四级查找现找：
     `DSH_TOOLS_ENTRY` 环境变量 → 按包名 import → 沿 `DSH_INSTALL_DIR` 祖先翻 →
     从 node 往上翻 `node_modules`。都找不到就用内置等价检查兜底并打印怎么指路。
     测试自身还有一条守卫，出现 `file:///X:/…` 或引号包起来的盘符绝对路径就报错。
