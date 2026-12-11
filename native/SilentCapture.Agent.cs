@@ -765,6 +765,12 @@ namespace SilentCapture
                                              int.Parse(args[2], CultureInfo.InvariantCulture),
                                              int.Parse(args[3], CultureInfo.InvariantCulture));
                     case "launch": return Launch(args);
+                    // Internal: the detached handle holder that keeps a keepAlive launch
+                    // alive. Handles arrive as inherited raw values, not paths.
+                    case "hold": return Launcher.Hold(
+                        int.Parse(args[1], CultureInfo.InvariantCulture),
+                        new IntPtr(long.Parse(args[2], CultureInfo.InvariantCulture)),
+                        new IntPtr(long.Parse(args[3], CultureInfo.InvariantCulture)));
                     case "text": return Text(long.Parse(args[1], CultureInfo.InvariantCulture),
                                              args.Count > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 4000);
                     default:
@@ -1162,7 +1168,7 @@ namespace SilentCapture
         {
             if (args.Count < 4)
             {
-                Console.Error.WriteLine("usage: agent launch <exe> <workdir> <waitMs> [--visible] [--] [args...]");
+                Console.Error.WriteLine("usage: agent launch <exe> <workdir> <waitMs> [--visible] [--keep-alive] [--] [args...]");
                 return 2;
             }
 
@@ -1171,10 +1177,12 @@ namespace SilentCapture
             int waitMs = int.Parse(args[3], CultureInfo.InvariantCulture);
 
             bool visible = false;
+            bool keepAlive = false;
             int i = 4;
             for (; i < args.Count; i++)
             {
                 if (args[i] == "--visible") { visible = true; continue; }
+                if (args[i] == "--keep-alive") { keepAlive = true; continue; }
                 if (args[i] == "--") { i++; break; }
                 break;
             }
@@ -1194,7 +1202,8 @@ namespace SilentCapture
 
             string desktop, err;
             IntPtr job, hProc, hDesk;
-            int pid = Launcher.Start(exe, cmd.ToString(), workDir, visible, out desktop, out err, out job, out hProc, out hDesk);
+            int pid = Launcher.Start(exe, cmd.ToString(), workDir, visible, keepAlive,
+                out desktop, out err, out job, out hProc, out hDesk);
 
             Json j = new Json();
             if (pid == 0)
@@ -1269,10 +1278,48 @@ namespace SilentCapture
 
             int elapsed = (int)(Environment.TickCount - started);
 
-            // Whatever happened, the job is terminated before we report: an orphaned
-            // helper process left behind is the failure mode that bites later, in a
-            // different conversation, with no trace back to this run.
-            if (timedOut) Launcher.KillTree(job);
+            // Under keepAlive, reaching waitMs is the expected outcome, not a timeout: the
+            // caller asked us to watch for a while and then leave the target running. Only
+            // report timedOut when we are about to kill the tree because time ran out.
+            if (keepAlive && timedOut) timedOut = false;
+
+            // Whether the target survives this call is a real API decision, not an
+            // implementation detail - a "start a dev server, then screenshot it" flow
+            // cannot work if the server dies when the first call returns.
+            //
+            // The kill-on-close job means closing our handles IS the teardown, and that
+            // used to happen unconditionally. Measured before this was fixed: a child
+            // appending to a file every 200 ms stopped at exactly waitMs, at 0, 1500 and
+            // 3000 alike.
+            //
+            // keepAlive hands the job and desktop handles to a detached holder that waits
+            // for the root process, so the tree lives until it exits on its own and then
+            // gets cleaned up anyway. Without keepAlive the old behaviour stands: stop it
+            // here, because an orphan with no trace back to this run is worse.
+            bool stillRunning = false;
+            string holderError = null;
+
+            if (keepAlive && !visible)
+            {
+                if (Launcher.DetachToHolder(pid, job, hDesk, out holderError))
+                {
+                    // The holder owns the handles now. Closing them here would kill the
+                    // tree through kill-on-close, which is exactly what we are avoiding.
+                    stillRunning = !timedOut && Launcher.IsProcessAlive(pid);
+                }
+                else
+                {
+                    // Could not hand off. Falling back to the killing path is the honest
+                    // option: report it rather than pretend the target is alive.
+                    if (timedOut) Launcher.KillTree(job);
+                    Launcher.CloseAll(job, hProc, hDesk);
+                }
+            }
+            else
+            {
+                if (timedOut) Launcher.KillTree(job);
+                Launcher.CloseAll(job, hProc, hDesk);
+            }
             Thread.Sleep(80);
 
             IntPtr fgAfter = Native.GetForegroundWindow();
@@ -1296,7 +1343,11 @@ namespace SilentCapture
              .Int("fgAfterPid", fgAfterPid)
              .Str("fgAfterName", Native.ProcName(fgAfterPid))
              .Bool("stoleForeground", weTookForeground)
+             .Bool("stillRunning", stillRunning)
+             .Bool("keepAlive", keepAlive)
              .Raw("fgAfterChain", ChainJson(fgAfterPid));
+
+            if (holderError != null) j.Str("holderError", holderError);
 
             // One sentence an agent (or a human) can act on without parsing numbers.
             string verdict;

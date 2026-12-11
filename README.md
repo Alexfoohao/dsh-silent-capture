@@ -8,7 +8,7 @@
 |---|---|---|
 | 网页 / 本地 HTTP 服务 | 无头 Chromium + CDP 截图 | 是，完全不建窗口 |
 | Electron 应用 | `show:false` 隐藏窗口 + 原生 `capturePage` | 是，不进任务栏 |
-| Qt / 原生窗口 | 走 `silent_launch` 的私密桌面启动，目标自己出图 | 是，窗口从未出现在用户屏幕上 |
+| Qt / 原生窗口 | 目标自带抓图参数，窗口摆在屏幕 1 的工作区内（**尚未切到私密桌面**，见已知限制 3） | 否：窗口在用户屏幕上存在过，只是不动它、不抢前台 |
 
 每次调用都返回**三重叠证据**，不是一句「我没打扰你」：
 
@@ -52,13 +52,14 @@ silent_launch({ executablePath: 'C:\\app\\app.exe', args: ['--dev'], waitMs: 500
 
 ## 装哪个版本
 
-**新装用 0.2.1。** 0.1.0 是早期版本，缺三重叠证据（无窗口集 diff、无时间线）、
+**新装用 0.2.2。** 0.1.0 是早期版本，缺三重叠证据（无窗口集 diff、无时间线）、
 sidecar 会落窗口标题与本机绝对路径、原生助手也不含前台事件钩子。它留在索引里只为
 让已装 0.1.0 的用户能正常更新，不是给新用户装的。
 
 | 版本 | 装在什么时候 | 主要差别 |
 |---|---|---|
-| 0.2.1 | 现在新装 | 三重叠证据、sidecar 只留文件名与机器哈希、原生助手带前台事件钩子 |
+| 0.2.2 | 现在新装 | 新增 `silent_launch`：GUI 程序跑在本次专属私密桌面上，窗口从不出现；修正脱敏范围 |
+| 0.2.1 | 0.2.2 之前 | 三重叠证据、sidecar 只留文件名与机器哈希、原生助手带前台事件钩子 |
 | 0.2.0 | 0.2.1 之前 | 三重叠证据，但 sidecar 落窗口标题与绝对路径 |
 | 0.1.0 | 最早 | 只有前后两次点采样，判不出「中途抢过又还回去」 |
 
@@ -86,13 +87,14 @@ node scripts/scan-paths.mjs --pkg dist/x.tgz     # 某个包
 | 中途抢过、抓完还回去 | 起窗瞬间抢了一下前台 | 前后一样，看着「没打扰」 | 时间线能抓到 |
 | 弹窗不做前台 | 提示框、状态条、devtools 边栏 | 前台没变，看不出 | 窗口 diff 抓到 |
 
-窗口 diff 还要**分级**：Qt 路线把窗口挪到屏幕外，它对 `IsWindowVisible` 仍是 `true`。
-只数窗口个数会把自己的窗口误报成打扰，所以按屏幕内外分，再按归属分：
+窗口 diff 还要**分级**：Qt 路线里目标窗口是摆在屏幕 1 工作区内的可见窗口，
+它对 `IsWindowVisible` 是 `true`。只数窗口个数会把自己的窗口误报成打扰，
+所以按屏幕内外分，再按归属分：
 
 | 新增窗口 | 判定 | 算打扰？ |
 |---|---|---|
 | 零新增 | 干净 | 否 |
-| 全在屏幕外 + 全是我方 | 我方挪出去的 | 否 |
+| 全在屏幕外 + 全是我方 | 我方挪出去的（历史路线） | 否 |
 | 我方在屏幕内新增 | 用户可能看到了 | **是** |
 | 屏幕外但不属于我方 | 用户看不到，来源未知 | 否，但如实标注 |
 
@@ -119,8 +121,11 @@ Qt 是例外，两条更干净的路都不成立：
 - `QT_QPA_PLATFORM=offscreen` → 同上
 - `PrintWindow` → D3D 渲染拿不到内容（实测 geom-fail，句柄还在数百毫秒内失效）
 
-唯一可行是照常可见启动、起窗瞬间挪到屏幕外。实测挪屏外那张与屏幕内那张像素逐项一致
-（1619 vs 1623 色）。**因此 Qt 路线必须由目标自带抓图参数**，插件不假装能通用截图。
+唯一可行是照常可见启动、让目标自己出图。实测屏内与屏外抓出来的是同一张画面
+（1619 vs 1623 色），所以位置不影响结果——现在按硬规则把窗口摆在屏幕 1 工作区内，
+不再挪到屏幕外（「挪 -20000 离屏」2026-12-10 已废止）。
+但**目标窗口在屏幕上仍然可见**，这是这条路线目前的代价，见已知限制 3。
+**Qt 路线必须由目标自带抓图参数**，插件不假装能通用截图。
 
 ## 前台自检怎么判
 
@@ -282,7 +287,11 @@ silent_screenshot({
    不给 `grabArgs` 时工具直接报错并说明原因，不会假装拍到了。
 2. **hidden 下 CDP 截图会超时。** 这是 Electron 路线必须走原生 `capturePage` 的原因，
    不是可选优化。想改回 CDP 会直接失败。
-3. **Qt 窗口确实在屏幕上存在过一瞬间**（起窗到挪走之间）。这条路线是「挪开」不是「不建」。
+3. **Qt 路线目前不是无痕的：窗口会出现在用户屏幕上。** 这条路线还没有切到私密桌面
+   （私密桌面上 Qt 拿不到显示面，`grabToImage` 直接报 `item's window is not visible`）。
+   现在的做法是把窗口摆进屏幕 1 的工作区再让目标自己出图，全程不动它、不抢前台，
+   但**用户看得见那个窗口**。需要真正无痕的场景应改用网页或 Electron 路线，
+   或等 Qt 路线重建在私密桌面之上。
 4. **前台自检依赖 `bin/silent-capture-agent.exe`**（随插件分发，Windows）。
    缺了它 `attributable=false`，工具会如实说「无法自证」，不会说「没打扰」。
 5. **`ELECTRON_RUN_AS_NODE=1` 会让 Electron 路线静默失效。** 有这个变量时
@@ -290,7 +299,7 @@ silent_screenshot({
    会显式删掉它。
 6. **`NODE_OPTIONS=--require` 里路径必须用正斜杠。** 反斜杠会被当转义符吃掉，
    报 `Cannot find module 'H:AppsDeepseek...'`。插件内部已转。
-7. **只支持 Windows。** 前台自检、`SetWindowPos` 挪屏外都是 Win32 API。
+7. **只支持 Windows。** 前台自检、私密桌面（`CreateDesktopW`）、窗口定位都是 Win32 API。
    非 Windows 上 `silent_screenshot_capabilities` 会如实报不可用。
 8. **网页路线需要系统装有 Chromium 内核浏览器**（Chrome 或 Edge）。
    不捆绑浏览器——装插件不该顺带装几百 MB。可用 `DSH_SILENT_CAPTURE_BROWSER` 指定。
@@ -411,13 +420,13 @@ node tests/verify-negative.test.mjs # 反向验证：故意抢前台，自检必
 ### 反向验证分两段
 
 ```
-node scripts/verify-negative.mjs           # A 段（默认）：窗口全程在屏幕外，零打扰
+node scripts/verify-negative.mjs           # A 段（默认）：窗口全程不动前台，零打扰
 node scripts/verify-negative.mjs --steal   # A + B 段（B 会短暂抢前台）
 ```
 
-- **A 段**：起一个自家窗口程序，立刻挪到屏幕外，比对窗口集。
+- **A 段**：起一个自家窗口程序，比对窗口集。
   必须报出「新增 1 个窗口，属于我方」——直接反驳「diff 永远说没变」。
-  实测 `stoleForeground=false`，用户全程看不到东西。
+  实测 `stoleForeground=false`，用户全程不会被抢前台。
 - **B 段**：把前台切到自家窗口，`judgeForeground` 必须报 `stole=true` 然后还原。
 
 两段都是在反驳同一种假检测：一个永远输出 `stole=false` 的自检。
@@ -426,7 +435,7 @@ node scripts/verify-negative.mjs --steal   # A + B 段（B 会短暂抢前台）
 ## 结构
 
 ```
-index.js                       工具注册（silent_screenshot / silent_screenshot_capabilities）
+index.js                       工具注册（silent_screenshot / silent_launch / capabilities / targets）
 test.mjs                       发版自测入口（不进发布包）
 lib/png.js                     PNG 头读数（零依赖，不解码像素）
 lib/foreground.js              前台观测 / 归属链 / 判定 / 还原
@@ -434,18 +443,23 @@ lib/evidence.js                窗口集 diff / 全程时间线 / 证据 sidecar
 lib/web.js                     无头 Chromium + 最小 CDP 客户端 + 交互动作层
 lib/electron.js                hidden 窗口 + capturePage 调度
 lib/qt.js                      Qt 路线调度（含 grabArgs 目录解析）
+lib/launch.js                  silent_launch：私密桌面启动 + keepAlive 持有者
+lib/targets.js                 可抓目标清点（silent_screenshot_targets）
+lib/png-sample.js              样本图生成（不进包）
 scripts/electron-hook.cjs      注入 Electron 主进程的抓图 hook
-scripts/qt.ps1                 Qt 挪屏外 + 三样还原（位置/注册表/前台）
+scripts/qt.ps1                 Qt 抓图 + 三样还原（位置/注册表/前台）
 scripts/fixture-server.mjs     渲染自证页（渐变/Canvas/SVG，不进包）
 scripts/interactive-fixture.mjs 交互验证页（按钮/输入/懒加载，不进包）
 scripts/verify-negative.mjs    反向验证，A/B 两段（不进包）
-native/SilentCapture.Agent.cs  原生助手（fg/chain/restore/windows/move/top/watch）
+native/SilentCapture.Agent.cs  原生助手入口与各子命令
+native/SilentCapture.Launch.cs 私密桌面启动 / job / keepAlive 持有者
 native/WindowFixture.cs        反向验证用的最小可见窗口
-bin/silent-capture-agent.exe   编译产物（进包，16384 B）
+native/DesktopProbe.cs         私密桌面渲染探针（不进包）
+bin/silent-capture-agent.exe   编译产物（进包）
 bin/window-fixture.exe         反向验证靶子（不进包）
 ```
 
-发布包只含运行时真正用到的 14 个文件，清单见 `package.json` 的 `files`。
+发布包只含运行时真正用到的文件，清单见 `package.json` 的 `files`。
 
 ## 许可
 

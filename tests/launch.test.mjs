@@ -107,3 +107,95 @@ test('launch å‘½ä»¤å¿…é¡»å­˜åœ¨ä¸”èƒ½è¢«è®¤å‡ºæ¥', { skip: !haveAgent && 'no na
   })()
   assert.match(launchUsage, /launch <exe>/, 'launch è‡ªå·±çš„ç”¨æ³•è¦æ‰“å‡ºæ¥ï¼Œè¯´æ˜è¿™ä¸ª case çœŸçš„è¿›å»äº†')
 })
+
+// ---- keepAlive ------------------------------------------------------------
+//
+// ÊØµÄÊÇ 2026-12-11 ´ó·ÊÓãÊµ²â³öÀ´µÄÄÇ¸öÕæÈ±Ïİ£ºµ÷ÓÃ·µ»Ø¼´É±¡£
+// Ô­ÊµÏÖÎŞÌõ¼ş CloseAll£¬job ´ø JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE£¬
+// ¹Ø¾ä±ú¾ÍµØÖÕÖ¹Õû¿ÃÊ÷¡£Êµ²â£ºÃ¿ 200ms ÂäÅÌµÄÌ½ÕëÔÚ waitMs=0/1500/3000
+// Èıµµ¶¼Ç¡ºÃÍ£ÔÚ waitMs ¡ª¡ª ¡¸ÏÈÆğ dev server ÔÙ×¥Í¼¡¹¸ù±¾²»¿ÉÄÜ³ÉÁ¢¡£
+//
+// µÚ¶ş¸ö¿ÓÊÇĞŞ keepAlive Ê±×²³öÀ´µÄ£ºÄ¿±ê¼Ì³ĞÁË stdout ¹ÜµÀ£¬Node µÈ²»µ½ EOF¡£
+// Êµ²âÇëÇó 500ms µÄµ÷ÓÃÍÏµ½ 6162ms ²Å·µ»Ø£¬ÄÇÊ± 6 ÃëµÄÄ¿±êÒÑ¾­×Ô¼ºÍËÁË£¬
+// ÓÚÊÇ¡¸¸ÕÆğ³É¹¦µÄ½ø³Ì¡¹±»±¨³É stillRunning:false¡£ËùÒÔÕâÌõÓÃÀıÍ¬Ê±¿¨Ê±³¤¡£
+
+test('keepAlive£ºµ÷ÓÃ·µ»ØºóÄ¿±êÈÔÔÚÔËĞĞ£¬ÇÒµ÷ÓÃ²»±»¹ÜµÀÍÏ×¡', { skip: !haveAgent && 'no native launcher here' }, async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const log = path.join(os.tmpdir(), `sc-keepalive-${process.pid}-${Date.now()}.log`)
+  const child = path.join(os.tmpdir(), `sc-keepalive-${process.pid}-${Date.now()}.mjs`)
+  const logLit = JSON.stringify(log)
+
+  // ×Ó½ø³ÌÃ¿ 150ms ¼ÇÒ»´ÎĞÄÌø£¬2.5 Ãëºó×Ô¼ºÍË³ö¡£
+  fs.writeFileSync(child, [
+    "import fs from 'node:fs'",
+    'let n = 0',
+    `const t = setInterval(() => { n++; fs.appendFileSync(${logLit}, 'tick ' + n + '\\n') }, 150)`,
+    `setTimeout(() => { clearInterval(t); fs.appendFileSync(${logLit}, 'END ' + n + '\\n') }, 2500)`,
+  ].join('\n'), 'utf8')
+
+  const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
+  const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
+
+  try {
+    // Ö»Òª 300ms£¬Ä¿±ê»á»î 2.5s£ºµ÷ÓÃ±ØĞëºÜ¿ì»ØÀ´£¬Ä¿±ê±ØĞë»¹ÔÚĞ´¡£
+    const t0 = Date.now()
+    const r = await launchHidden({
+      executablePath: process.execPath,
+      args: [child],
+      waitMs: 300,
+      keepAlive: true,
+    })
+    const callMs = Date.now() - t0
+
+    assert.equal(r.keepAlive, true, '·µ»ØÌåÒªËµÇåÕâ´ÎÊÇ keepAlive')
+    assert.equal(r.privateDesktop, true, 'keepAlive Ò²±ØĞëÊÇË½ÃÜ×ÀÃæ')
+    assert.equal(r.addedOnScreen, 0, 'keepAlive Ò²²»ĞíÓĞ´°¿Ú½øÓÃ»§ÆÁÄ»')
+    assert.equal(r.stoleForeground, false, 'keepAlive Ò²²»ĞíÇÀÇ°Ì¨')
+
+    // Ê±³¤ÊØÃÅ£ºÄ¿±ê»î 2.5s£¬Èô¹ÜµÀÃ»¶Ï¿ª£¬ÕâÀï»áµÈÂú 2.5s¡£
+    assert.ok(callMs < 1800, `µ÷ÓÃ±»ÍÏ×¡ÁË ${callMs}ms ¡ª¡ª Ä¿±êÈÔÕ¼×Å stdout ¹ÜµÀ£¬µ÷ÓÃ·½»áÒÔÎªËüÒÑ¾­ËÀÁË`)
+
+    assert.equal(r.stillRunning, true, 'keepAlive ÆğµÄÄ¿±êÔÚµ÷ÓÃ·µ»ØÊ±Ó¦ÈÔÔÚÔËĞĞ')
+    assert.equal(r.timedOut, false, 'keepAlive ÏÂ waitMs µ½µã²»ÊÇ³¬Ê±')
+
+    const atReturn = lines().length
+    await sleep(900)
+    const later = lines().length
+    assert.ok(later > atReturn, `·µ»ØºóÓÖ¹ıÁË 900ms£¬ĞÄÌøÃ»ÓĞÔö¼Ó£¨${atReturn} -> ${later}£©£º½ø³ÌÆäÊµÒÑ±»ÖÕÖ¹`)
+  } finally {
+    try { fs.unlinkSync(child) } catch {}
+    try { fs.unlinkSync(log) } catch {}
+  }
+})
+
+test('keepAlive ¹Ø±ÕÊ±£ºÄ¿±êËæµ÷ÓÃ½áÊø£¬²»Áô¹Â¶ù', { skip: !haveAgent && 'no native launcher here' }, async () => {
+  // Ä¬ÈÏĞĞÎª²»ÄÜ±» keepAlive µÄ¸Ä¶¯´øÆ«£º²»´« keepAlive ¾ÍÊÇ¡¸ÓÃÍê¼´Í£¡¹¡£
+  const r = await launchHidden({
+    executablePath: FIXTURE,
+    args: ['Ä¬ÈÏ¼´Í£ÓÃÀı'],
+    waitMs: 600,
+  })
+  assert.equal(r.keepAlive, false)
+  assert.equal(r.stillRunning, false, 'Ã»ÓĞ keepAlive Ê±²»¸ÃÉù³ÆÄ¿±ê»¹»î×Å')
+  assert.equal(r.addedOnScreen, 0)
+})
+
+// ---- already-running ÊØÎÀ ------------------------------------------------
+//
+// Ë½ÃÜ×ÀÃæ²ØµÃ×¡¡¸ĞÂÆğµÄÄÇ¸ö¡¹£¬²Ø²»×¡¡¸ÒÑ¾­ÔÚÅÜµÄÄÇ¸ö¡¹£ºµ¥ÀıÓ¦ÓÃÊÕµ½µÚ¶ş´Î
+// Æô¶¯»áÈ¥ restore + show + focus ÓÃ»§ÊÖÀïÄÇ·İ£¬´°¿ÚÖ±½Ó¶¥µ½ÓÃ»§ÃæÇ°¡£
+// ÕâÊÇÎ¨Ò»ÄÜÈÆ¹ıË½ÃÜ×ÀÃæÍµÇ°Ì¨µÄÂ·¾¶£¬ËùÒÔ±ØĞëÔÚ spawn Ö®Ç°¾ÍÀ¹¡£
+
+test('already-running ÊØÎÀÄÜÈÏ³öÍ¬¾µÏñÃû½ø³Ì', async () => {
+  const { runningByName } = await import('file:///' + path.join(ROOT, 'lib', 'launch.js').replace(/\\/g, '/'))
+
+  // ¸ºÀı£º²»´æÔÚµÄ³ÌĞò±ØĞë»Ø¿ÕÊı×é£¬·ñÔòÊØÎÀ»áÀ¹×¡Ò»ÇĞ
+  assert.deepEqual(runningByName('C:/definitely/not/here-xyzzy.exe'), [],
+    '²»´æÔÚµÄ³ÌĞò²»¸Ã±»ÅĞ³É¡¸ÒÑÔÚÔËĞĞ¡¹£¬·ñÔòÕâ¸öÊØÎÀ»á°ÑËùÓĞÆô¶¯¶¼¾Üµô')
+
+  // ÕıÀı£º±¾½ø³Ì×Ô¼ºÒ»¶¨ÔÚÔËĞĞ
+  const self = runningByName(process.execPath)
+  assert.ok(self.length > 0, 'ÈÏ²»³öÕıÔÚÔËĞĞµÄ node£ºÊØÎÀµÈÓÚÃ»×°')
+  assert.ok(self.some((p) => p.pid === process.pid), 'ÖÁÉÙÒªÈÏ³öµ±Ç°½ø³Ì×Ô¼ºµÄ pid')
+})

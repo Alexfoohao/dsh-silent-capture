@@ -40,7 +40,7 @@ import {
 import { captureWeb, findBrowser } from './lib/web.js'
 import { captureElectron, findElectron, electronReady, runningInstances } from './lib/electron.js'
 import { captureQt, qtReady } from './lib/qt.js'
-import { launchHidden, launchReady } from './lib/launch.js'
+import { launchHidden, launchReady, runningByName } from './lib/launch.js'
 import { pickTargets } from './lib/targets.js'
 
 export const name = 'silent-capture'
@@ -615,10 +615,13 @@ export function apply(ctx, config = {}) {
       + 'smoke-testing an app, opening a preview, running a target you are about to screenshot. Starting '
       + 'such a program any other way puts a real window in front of the user; that is the one thing '
       + 'this whole plugin exists to prevent, and launching is where most of it happens.\n'
-      + 'The process tree is placed in a kill-on-close job, so nothing is left orphaned when the run '
-      + 'ends; waitMs is how long this call watches before returning, and the program keeps running '
-      + 'afterwards. A target on the private desktop can still do its own work and write its own files '
-      + '(measured: a Qt app rendered and saved a 98 KB PNG there).\n'
+      + 'The process tree is placed in a kill-on-close job, so nothing is left orphaned: without '
+      + 'keepAlive the target stops when the call returns, and with keepAlive a detached holder '
+      + 'keeps it alive until it exits on its own, then releases the job and the private desktop. '
+      + 'Set keepAlive when you will use the program beyond this one call — a dev server you then '
+      + 'screenshot, an app you then interact with — and read stillRunning on the result, because a '
+      + 'short-lived target can finish by itself first. A keepAlive target gets no console, so '
+      + 'anything it reports has to be read from a file it writes.\n'
       + 'Every result reports what the user actually experienced: windowsBefore/windowsAfter, how many '
       + 'new windows of ours appeared on their screen, the foreground process before and after, and a '
       + 'verdict sentence. Read that rather than assuming: addedOnScreen > 0 means a window leaked into '
@@ -1292,9 +1295,19 @@ export function apply(ctx, config = {}) {
         },
         waitMs: {
           type: 'integer',
-          description: 'How long to let it run before reporting, in ms. Default 0 (start and return '
-            + 'immediately). The process keeps running after the call returns; it is killed only if '
-            + 'this call has to time it out.',
+          description: 'How long to watch before reporting, in ms. Default 0 (start and return '
+            + 'immediately). What happens next depends on keepAlive: with keepAlive the target '
+            + 'keeps running afterwards; without it, this call stops the target when it returns.',
+        },
+        keepAlive: {
+          type: 'boolean',
+          description: 'Leave the target running after the call returns. Default false. Set it when '
+            + 'you intend to use the program for more than this one call — a dev server you will '
+            + 'then screenshot, an app you will interact with. A detached holder keeps the private '
+            + 'desktop and the job alive and releases both when the target exits, so nothing leaks. '
+            + 'Check stillRunning on the result: a short-lived target can finish on its own first. '
+            + 'While it runs, the target has no console: its stdout and stderr go nowhere, so read '
+            + 'anything it reports from a file it writes instead.',
         },
         visible: {
           type: 'boolean',
@@ -1340,6 +1353,8 @@ export function apply(ctx, config = {}) {
           fgAfterPid: { type: 'integer' },
           fgAfterName: { type: 'string' },
           stoleForeground: { type: 'boolean' },
+          stillRunning: { type: 'boolean' },
+          keepAlive: { type: 'boolean' },
           verdict: { type: 'string' },
         },
       },
@@ -1353,6 +1368,9 @@ export function apply(ctx, config = {}) {
               : `反向验证：在用户桌面启动 pid ${value.pid}`,
             `用户桌面窗口 ${value.windowsBefore} → ${value.windowsAfter}，我方新增 ${value.addedOnScreen} 个`,
             `前台 ${value.fgBeforeName}(${value.fgBeforePid}) → ${value.fgAfterName}(${value.fgAfterPid})`,
+            value.keepAlive
+              ? (value.stillRunning ? '进程仍在运行（keepAlive）' : '进程已自行退出（keepAlive 已释放其桌面与作业）')
+              : '进程已随本次调用结束',
             value.verdict,
           ].join('\n'),
         }]
@@ -1370,11 +1388,32 @@ export function apply(ctx, config = {}) {
       }
     },
     async execute(args) {
+      // Refuse to start a second copy of something already running.
+      //
+      // The private desktop hides a new instance, but a single-instance app answers a
+      // second launch by restoring and focusing the copy the user already has — so the
+      // guard has to run before we spawn anything. Same reasoning as the Electron
+      // capture route, and measured there: the existing window jumps to the front.
+      // visible:true is the deliberate reverse-verification path, so it is exempt.
+      if (!args.visible) {
+        const already = runningByName(args.executablePath)
+        if (already.length > 0) {
+          throw new Error(
+            `${path.basename(args.executablePath)} is already running `
+            + `(pid ${already.map((p) => p.pid).join(', ')}). Launching a second copy would not stay `
+            + 'on the private desktop: a single-instance app answers a second launch by restoring and '
+            + 'focusing the one you already have, which puts its window in front of the user. '
+            + 'Use the copy that is already running, close it first, or capture it instead of launching it.',
+          )
+        }
+      }
+
       const res = await launchHidden({
         executablePath: args.executablePath,
         args: args.args || [],
         cwd: args.cwd,
         waitMs: args.waitMs ?? 0,
+        keepAlive: Boolean(args.keepAlive),
         visible: Boolean(args.visible),
       })
       return {
@@ -1402,6 +1441,8 @@ export function apply(ctx, config = {}) {
         fgAfterPid: Number(res.fgAfterPid) || 0,
         fgAfterName: res.fgAfterName || '',
         stoleForeground: Boolean(res.stoleForeground),
+        stillRunning: Boolean(res.stillRunning),
+        keepAlive: Boolean(res.keepAlive),
         verdict: res.verdict || '',
       }
     },
