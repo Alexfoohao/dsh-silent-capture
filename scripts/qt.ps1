@@ -728,6 +728,23 @@ $result.images = @($imgs | ForEach-Object {
     [pscustomobject]@{ file = $_.FullName; bytes = $_.Length; name = $_.Name }
   })
 
+# 我方进程 pid 必须交给调用方。
+#
+# 前台自检要判「这次抢前台的是不是我们自己起的」，判据是拿前台 pid 沿
+# ParentProcessId 往上走、看能不能走到本次真正启动的目标进程。拿不到这个
+# 锚点，调用方只能退回「以自己为锚点」，那就会把宿主里别的会话派生的进程
+# 全算成我方——实测踩过：qt 抓图报「我方 electron(33676) 占了前台 1838ms」，
+# 实际上那是另一个项目的常驻 electron，与本次抓图无关。
+#
+# $ours 是循环里算出来的同镜像名新进程，$proc.Id 是 Process.Start 亲手起的那个；
+# 两个都要带出去，前者覆盖 Qt 自行重启子进程的情况，后者是兜底锚点。
+$result.ourPids = @(
+  @($ours) + @($proc.Id) |
+    Where-Object { $_ -and [int]$_ -gt 0 } |
+    Sort-Object -Unique
+)
+$result.targetPid = [int]$proc.Id
+
 $result.ok = ($imgs.Count -gt 0)
 $result.notes = @($notes)
 if (-not $result.ok) { [void]$notes.Add("no png produced in $Out (exit=$($result.exitCode))"); $result.notes = @($notes) }

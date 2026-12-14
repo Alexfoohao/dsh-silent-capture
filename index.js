@@ -821,6 +821,18 @@ export function apply(ctx, config = {}) {
               )
             }
             const latest = res.images.reduce((a, b) => ((b.mtimeMs || 0) >= (a.mtimeMs || 0) ? b : a))
+            // Qt 目标也是我方进程树的一根：目标进程 pid 必须登记，否则前台自检
+            // 拿不到本次的锚点，只能退回「以本进程为锚点」，把宿主里别的会话
+            // 派生的进程全算成我方 —— 实测报过「我方 electron(33676) 占了前台
+            // 1838ms」，那个 electron 其实是另一个项目的常驻进程。
+            for (const p of [Number(res.targetPid) || 0, ...(res.ourPids || [])]) {
+              if (!p) continue
+              if (!ourPids.includes(p)) {
+                ourPids.push(p)
+                ourPidWhy.set(p, 'qt 目标进程')
+              }
+              if (!spawnPids.includes(p)) spawnPids.push(p)
+            }
             shot = {
               buffer: readFileSync(latest.file),
               ms: Date.now() - t0,
@@ -879,9 +891,19 @@ export function apply(ctx, config = {}) {
       //   1. 锚点优先用「本次抓图真正创建的子进程」（electron 主进程 / Qt 目标），
       //      它们才是这一轮我方的根；拿不到才退回本进程。
       //   2. 吸收祖先时只收到锚点为止，锚点之上的宿主祖先一律不收。
+      //
+      // 兜底锚点必须区别对待：process.pid 是宿主里的 node 子进程，宿主派生的
+      // 每一个进程（别的会话、别的 Bot、别的插件）都会在它下面。拿它当锚点
+      // 再沿链吸收，等于把所有同宿主的东西都算成我方。实测就出过这个假警报：
+      // qt 抓图报「我方 electron(33676) 占了前台 1838ms」，那个 electron 是
+      // 另一个项目的常驻进程，跟这次抓图毫无关系。
+      //
+      // 所以：靠兜底锚点时只吸收它的**直接子进程**（chain 上紧邻的那一层），
+      // 不往上再爬。真有自己起的进程时锚点是它们，兜底根本不启用。
       const anchorPids = spawnPids.filter((p) => p > 0 && ourPids.includes(p))
+      const usingFallbackAnchor = anchorPids.length === 0
       // 没有任何自己创建的进程（web 路线不建窗口）时，才用本进程兜底
-      if (anchorPids.length === 0) anchorPids.push(process.pid)
+      if (usingFallbackAnchor) anchorPids.push(process.pid)
 
       const seenPids = new Set()
       for (const w of [...winBefore.windows, ...winAfter.windows]) {
@@ -900,6 +922,9 @@ export function apply(ctx, config = {}) {
           // 从自己往上找第一个命中锚点的位置
           const hitIdx = chain.findIndex((c) => anchorPids.includes(c))
           if (hitIdx < 0) continue
+          // 兜底锚点只认直接子进程：中间还隔着别的 pid，说明它是宿主另起的
+          // 一条枝，不是这一轮抓图带出来的。
+          if (usingFallbackAnchor && hitIdx > 1) continue
           const anchor = chain[hitIdx]
           ourPids.push(p)
           ourPidWhy.set(p, `沿进程树追溯到 ${anchor}`)

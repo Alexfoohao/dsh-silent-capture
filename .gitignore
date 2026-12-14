@@ -22,3 +22,4 @@ desktop.ini
 
 # 写提交信息用的临时文件，不是源码
 .msg.txt
+.verify-*/

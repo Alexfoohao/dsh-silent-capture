@@ -389,3 +389,50 @@ function crc32(buf) {
   for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8)
   return (c ^ 0xFFFFFFFF) >>> 0
 }
+
+// ── 前台归属误判的回归（2026-12-14 实测踩出） ───────────────────────────────
+//
+// 现象：qt 抓图报「我方 electron(33676) 占了前台 1838ms」，实际上那个 electron
+// 是另一个项目的常驻进程，跟这次抓图没关系。根因有两条，缺一不可：
+//
+//   a. qt 分支从没把目标 pid 登记进 spawnPids，anchorPids 恒为空 → 兜底成
+//      process.pid（宿主里的 node 子进程）。宿主派生的每个进程都在它下面，
+//      于是沿链吸收时把同宿主的别家程序全算成我方。
+//   b. 兜底锚点没有收紧：拿 process.pid 当锚点还照常往上游走，必然误伤。
+//
+// 这两条都是静态可查的，所以放在默认跑的组里；不需要起进程。
+test('qt 结果必须带出目标 pid：前台归属要靠它当锚点', () => {
+  const qtJs = readFileSync(path.join(ROOT, 'lib', 'qt.js'), 'utf8')
+  assert.match(qtJs, /targetPid:\s*Number\(res\.targetPid\)/,
+    'lib/qt.js 必须把 qt.ps1 的 targetPid 透传出来，否则调用方拿不到本次锚点')
+  assert.match(qtJs, /ourPids:\s*Array\.isArray\(res\.ourPids\)/,
+    'lib/qt.js 必须透传 ourPids')
+
+  const ps1 = readFileSync(QT_PS1, 'utf8')
+  assert.match(ps1, /\$result\.ourPids\s*=\s*@\(/,
+    'scripts/qt.ps1 必须输出 ourPids')
+  assert.match(ps1, /\$result\.targetPid\s*=\s*\[int\]\$proc\.Id/,
+    'scripts/qt.ps1 必须输出 targetPid')
+})
+
+test('qt 分支必须把目标 pid 登记进 spawnPids（锚点），不能只进 ourPids', () => {
+  const src = readFileSync(INDEX, 'utf8')
+  // 找 qt 分支里登记目标进程的那一段
+  assert.match(src, /res\.targetPid/,
+    'index.js 的 qt 分支必须读 res.targetPid')
+
+  const qtBlock = src.slice(src.indexOf("route === 'qt'"), src.indexOf("route === 'web'") > 0 ? undefined : undefined)
+  assert.match(qtBlock, /spawnPids\.push\(p\)/,
+    'qt 分支必须把目标 pid 推进 spawnPids，否则锚点恒为空、必然落到兜底')
+
+  const electronPush = src.indexOf('if (res.childPid) spawnPids.push(res.childPid)')
+  assert.ok(electronPush > 0, 'electron 分支的 spawnPids 登记必须在')
+})
+
+test('兜底锚点必须收紧：process.pid 当锚点时只认直接子进程', () => {
+  const src = readFileSync(INDEX, 'utf8')
+  assert.match(src, /usingFallbackAnchor/,
+    'index.js 必须区分「兜底锚点」与「真实锚点」')
+  assert.match(src, /if \(usingFallbackAnchor && hitIdx > 1\) continue/,
+    '兜底锚点下必须拒绝隔层亲缘（hitIdx > 1），否则同宿主的别家程序会被算成我方')
+})
