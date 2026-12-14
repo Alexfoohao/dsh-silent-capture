@@ -6,7 +6,7 @@
 //
 // 真的会起进程，所以每个用例都很短、都带 waitMs 上限，并在 finally 里确认没有残留。
 
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs, { existsSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -123,7 +123,13 @@ test('launch 命令必须存在且能被认出来', { skip: !haveAgent && 'no na
 //   keepAlive 关掉 -> 返回后落盘停止，进程已退出
 // 只留前者，一个「永远说还活着」的实现也能过；只留后者，一个「永远杀」的实现也能过。
 
-// 造一个自己会落盘的探针：每 200ms 追加一行，2.5 秒后写 END 收尾。
+// 造一个自己会落盘的探针：每 200ms 追加一行，30 秒后写 END 收尾。
+//
+// 寿命为什么是 30 秒而不是 6 秒：6 秒刚好在「测试跑完 + waitDead 轮询」的
+// 总耗时之后，探针会自然退出。那样把 kill() 改成空操作，测试照样绿 ——
+// 因为进程自己走了，日志不会再被重建，收尾断言看不出区别。寿命拉长到远超
+// 测试耗时之后，「没杀掉」才会真露出来：MUTANT 下 waitDead 超时、cleanup
+// 删掉的日志被活着的探针重新 append 出来，收尾断言变红。
 function makeProbe(tag) {
 
   const stamp = process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7)
@@ -134,19 +140,39 @@ function makeProbe(tag) {
     "import fs from 'node:fs'",
     'let n = 0',
     'const t = setInterval(() => { n++; fs.appendFileSync(' + logLit + ", 'tick ' + n + '\\n') }, 200)",
-    'setTimeout(() => { clearInterval(t); fs.appendFileSync(' + logLit + ", 'END ' + n + '\\n') }, 6000)",
+    'setTimeout(() => { clearInterval(t); fs.appendFileSync(' + logLit + ", 'END ' + n + '\\n') }, 30000)",
   ].join('\n'), 'utf8')
+  // 记住本次起过的 pid，收尾只认这些 pid。
+  const pids = []
   return {
     child,
     log,
+    remember: (pid) => { if (pid) pids.push(pid) },
     lines: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []),
     // keepAlive 用例会把目标留在后台跑，测试收尾要把它收掉，别留孤儿。
+    //
+    // 原实现靠 wmic 按命令行匹配来杀，但这台机器上 wmic 根本不存在
+    // （Get-Command wmic 为空），execFileSync 每次都抛错、被 catch 吞成 []，
+    // 一个进程都没杀掉。探针继续每 200ms appendFileSync，把 cleanup() 刚删掉的
+    // 日志重新创建出来 —— 这就是 %TEMP% 里 sc-ka-on-*.log 越攒越多的原因。
+    // 现在直接按调用方拿到的 pid 杀，杀完等进程真正消失。
     kill: () => {
-      for (const line of (() => { try { return execFileSync('wmic', ['process', 'where', "name='node.exe'", 'get', 'ProcessId,CommandLine', '/format:csv'], { encoding: 'utf8', windowsHide: true, timeout: 10000 }).split('\n') } catch { return [] } })()) {
-        if (!line.includes(child.replace(/\\/g, '\\\\')) && !line.includes(child)) continue
-        const pid = line.trim().split(',').pop()
-        if (/^\d+$/.test(pid)) { try { execFileSync('taskkill', ['/PID', pid, '/T', '/F'], { windowsHide: true, timeout: 8000 }) } catch {} }
+      for (const pid of pids) {
+        try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 8000 }) } catch {}
       }
+      return pids
+    },
+    // 等进程表里查不到这些 pid 了，才算文件锁放开、日志不会再有新内容。
+    waitDead: (timeoutMs = 6000) => {
+      const deadline = Date.now() + timeoutMs
+      let spins = 0
+      while (Date.now() < deadline) {
+        if (pids.every((p) => !alive(p))) return true
+        // tasklist 本身就是同步子进程调用，天然带等待；这里再加一段忙等凑间隔。
+        const until = Date.now() + 150
+        while (Date.now() < until) spins++
+      }
+      return false
     },
     cleanup: () => { try { fs.unlinkSync(child) } catch {} try { fs.unlinkSync(log) } catch {} },
   }
@@ -165,9 +191,10 @@ function alive(pid) {
 test('keepAlive 默认开：调用返回后目标还在跑，落盘继续增长', { skip: !haveAgent && 'no native launcher here' }, async () => {
   const probe = makeProbe('ka-on')
   const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
+  let r
   try {
     const t0 = Date.now()
-    const r = await launchHidden({
+    r = await launchHidden({
       executablePath: process.execPath,
       args: [probe.child],
       waitMs: 800,
@@ -189,6 +216,7 @@ test('keepAlive 默认开：调用返回后目标还在跑，落盘继续增长'
 
     assert.equal(r.stillRunning, true, 'keepAlive 时目标在调用那一刻应当还活着')
     assert.equal(alive(r.pid), true, '返回时 pid ' + r.pid + ' 应当还在进程表里')
+    probe.remember(r.pid)
 
     const atReturn = probe.lines().length
     await sleep(2500)
@@ -199,16 +227,23 @@ test('keepAlive 默认开：调用返回后目标还在跑，落盘继续增长'
     // 进程表里查得到才是真的还在跑。探针寿命 6s，此刻它本该还在。
     assert.equal(alive(r.pid), true, '返回 2.5 秒后 pid ' + r.pid + ' 应当仍在进程表里')
   } finally {
+    // 顺序不能反：先杀、等它真的死透、再删日志。
+    // 反过来的话探针还活着，下一次 appendFileSync 就把刚删的日志重建出来。
+    probe.remember(r?.pid)
     probe.kill()
+    probe.waitDead()
     probe.cleanup()
+    assert.equal(existsSync(probe.log), false,
+      '收尾后日志不该还在：' + probe.log + '（探针进程没杀干净就会这样）')
   }
 })
 
 test('keepAlive 关掉：调用返回即停，落盘不再增长（反向对照）', { skip: !haveAgent && 'no native launcher here' }, async () => {
   const probe = makeProbe('ka-off')
   const sleep = (ms) => new Promise((s) => setTimeout(s, ms))
+  let r
   try {
-    const r = await launchHidden({
+    r = await launchHidden({
       executablePath: process.execPath,
       args: [probe.child],
       waitMs: 800,
@@ -225,7 +260,13 @@ test('keepAlive 关掉：调用返回即停，落盘不再增长（反向对照�
       'keepAlive 关掉后目标却还在落盘（' + atReturn + ' -> ' + later + '），说明它没被停掉')
     assert.equal(alive(r.pid), false, 'keepAlive 关掉后 pid ' + r.pid + ' 不该还在进程表里')
   } finally {
+    // 这条的目标本来就会自己退出，但同样按「杀 -> 等死 -> 删」走一遍，
+    // 不靠「它应该已经走了」这个假设。
+    probe.remember(r?.pid)
+    probe.kill()
+    probe.waitDead()
     probe.cleanup()
+    assert.equal(existsSync(probe.log), false, '收尾后日志不该还在：' + probe.log)
   }
 })
 
@@ -301,4 +342,27 @@ test('Qt 路线默认走私密桌面，不再在用户屏幕上建窗', { skip: 
   const src = readFileSync(path.join(ROOT, 'lib', 'qt.js'), 'utf8')
   assert.match(src, /hideMode = 'private-desktop'/, 'Qt 路线默认必须是 private-desktop')
   assert.match(src, /function captureQtPrivate/, '私密桌面实现不见了')
+})
+
+// ---- 全局残留判据 --------------------------------------------------------
+//
+// 单条用例里的「收尾后日志不该还在」抓不住这类缺陷：cleanup() 删掉日志的
+// 那一刻进程可能还活着，下一次 appendFileSync 又把它建回来，断言早已通过。
+// 真正的判据是全部用例跑完之后，%TEMP% 里的 sc-* 有没有变多。
+//
+// 这条不是形式主义：makeProbe 原来靠 wmic 按命令行找进程来杀，而这台机器
+// 上 wmic 根本不存在，kill() 每次都静默失败，于是每跑一次 launch.test.mjs
+// 就在 %TEMP% 攒下 sc-ka-on-*.log。测试一直是 10 pass / 0 fail。
+const TEMP_BEFORE = new Set(
+  fs.readdirSync(tmpdir()).filter((n) => n.startsWith('sc-')),
+)
+
+after(async () => {
+  // 给最后一条用例的探针一点时间落完盘，再数。
+  await new Promise((s) => setTimeout(s, 800))
+  const now = fs.readdirSync(tmpdir()).filter((n) => n.startsWith('sc-'))
+  const fresh = now.filter((n) => !TEMP_BEFORE.has(n))
+  assert.deepEqual(fresh, [],
+    '本套跑完在 %TEMP% 留下了 ' + fresh.length + ' 个 sc-* 条目（跑前已有 ' +
+    TEMP_BEFORE.size + ' 个，跑后 ' + now.length + ' 个）：' + fresh.join(', '))
 })
