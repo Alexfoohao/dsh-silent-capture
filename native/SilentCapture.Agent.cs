@@ -797,7 +797,7 @@ namespace SilentCapture
 
             List<string> args = new List<string>();
             foreach (string a in rawArgs) if (a != "--json") args.Add(a);
-            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|desktop|move|top|watch|screens|monitor|launch|look> [args]"); return 2; }
+            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|desktop|move|top|watch|screens|monitor|launch|look|start|run|stop|list|holddesk> [args]"); return 2; }
 
             string cmd = args[0].ToLowerInvariant();
             try
@@ -852,6 +852,17 @@ namespace SilentCapture
                     // returns a real frame (640x420, 282 distinct colours) without the
                     // capture side ever visiting that desktop or showing a window.
                     case "look": return Look(args);
+                    // A desktop that outlives one call: create it, put several programs
+                    // on it across separate calls, then tear it down as a unit.
+                    // Named desktop + named job is what makes it addressable from a
+                    // later process; a per-call desktop cannot be found again.
+                    case "start": return DesktopStart(args);
+                    case "run": return DesktopRun(args);
+                    case "stop": return DesktopStop(args);
+                    case "list": return DesktopList();
+                    // Internal: the holder that keeps a session desk alive. Lives on the
+                    // user's desktop and only waits for its state file to disappear.
+                    case "holddesk": return Launcher.HoldDesktopUntilStateGone(args[1], args.Count > 2 ? args[2] : "");
                     // Internal: the detached handle holder that keeps a keepAlive launch
                     // alive. Handles arrive as inherited raw values, not paths.
                     case "hold": return Launcher.Hold(
@@ -1511,6 +1522,8 @@ namespace SilentCapture
         // Quote an argument for CommandLineToArgvW. No quoting when it has neither a
         // space nor a tab - a trailing backslash right before a closing quote would
         // escape that quote and corrupt the argument.
+        internal static string QuoteForCommandLine(string s) { return Quote(s); }
+
         private static string Quote(string s)
         {
             if (s.Length == 0) return "\"\"";

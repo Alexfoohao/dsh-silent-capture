@@ -41,7 +41,14 @@ import { captureWeb, findBrowser } from './lib/web.js'
 import { captureElectron, findElectron, electronReady, runningInstances } from './lib/electron.js'
 import { captureQt, qtReady } from './lib/qt.js'
 import { launchHidden, launchReady, runningByName } from './lib/launch.js'
-import { lookAt, desktopReady } from './lib/desktop.js'
+import {
+  lookAt,
+  desktopReady,
+  startSession,
+  runOnDesktop,
+  stopSession,
+  listSessions,
+} from './lib/desktop.js'
 import { pickTargets } from './lib/targets.js'
 
 export const name = 'silent-capture'
@@ -590,6 +597,13 @@ export function apply(ctx, config = {}) {
       + 'silent_desktop_look captures what that program drew — right after launching it, this is how you '
       + 'see the result. silent_screenshot_targets cannot do that: it enumerates the user\'s desktop and '
       + 'the target is not there.\n'
+      + 'That desktop belongs to one call and cannot be addressed again. When the job takes several '
+      + 'steps — start a server, run something against it, capture the result, collect it all as a '
+      + 'unit — use silent_desktop_start to get a named desktop, silent_desktop_run to add each program '
+      + 'to it, silent_desktop_look to see any of them, and silent_desktop_stop to collect the whole '
+      + 'tree. silent_desktop_list shows what is still up. Read stillRunning from run: false means the '
+      + 'program died at once and the session is broken, so start a new one rather than retrying. '
+      + 'Always stop a session when done — it otherwise holds a desktop and a holder process.\n'
       + 'Two limits worth knowing before you reach for the electron route: an app that is already running '
       + 'cannot be captured (a single-instance app answers a second launch by restoring its own window to '
       + 'the front, and the capture still comes back empty), so capture its pages over the web route or '
@@ -1626,6 +1640,317 @@ export function apply(ctx, config = {}) {
         captured: res.captured,
         images: res.images,
       }
+    },
+  })
+
+  // -------------------------------------------------------------------------
+  // 一个活过多轮调用的桌面。
+  //
+  // launch 是「一次调用一张桌面」：目标与调用同生共死，看一眼单次运行画了什么
+  // 够用，但做不了分几步的事 —— 起服务、跑东西打它、看结果、整批收掉。那张
+  // 桌面没有名字，按定义就再也寻址不到。
+  //
+  // start / run / stop / list 把它翻过来：桌面有名字，holder 进程握着句柄，
+  // 作业也有名字，于是后一次调用能把另一个程序塞进同一棵树里。
+  // -------------------------------------------------------------------------
+  ctx.tools.register({
+    name: 'silent_desktop_start',
+    description:
+      'Create a private desktop that stays alive across several tool calls, so a multi-step job can '
+      + 'run where the user cannot see it. '
+      + 'Use it when one desktop is not enough: start a dev server, then run something against it, then '
+      + 'capture the result, then collect everything as a unit. silent_launch cannot do this — its '
+      + 'desktop belongs to that one call and cannot be addressed again. '
+      + 'Returns the desktop name to pass to silent_desktop_run and silent_desktop_stop. '
+      + 'Every call reports the foreground self-check: our own windows that appeared on the user\'s '
+      + 'screen (must be 0) and whether the foreground process changed (it must not). '
+      + 'Always call silent_desktop_stop when done, otherwise the desktop and its holder process stay '
+      + 'until they hit the 24-hour ceiling. silent_desktop_list shows what is still up.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        label: {
+          type: 'string',
+          description: 'A short name for this session, echoed back by silent_desktop_list. Optional.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'desktop', 'desktopReady', 'selfCheck'],
+        properties: {
+          ok: { type: 'boolean' },
+          desktop: { type: 'string' },
+          jobName: { type: 'string' },
+          holderPid: { type: 'integer' },
+          label: { type: 'string' },
+          desktopReady: { type: 'boolean' },
+          desktopsBefore: { type: 'integer' },
+          desktopsAfter: { type: 'integer' },
+          selfCheck: { type: 'object', additionalProperties: true },
+        },
+      },
+      render: (_a, v) => {
+        const value = v || {}
+        const sc = value.selfCheck || {}
+        return [{
+          type: 'text',
+          text: [
+            `私密桌面 ${value.desktop} 就绪（holder pid ${value.holderPid}）`,
+            `桌面总数 ${value.desktopsBefore} → ${value.desktopsAfter}`,
+            `用户桌面新增我方窗口 ${sc.addedOnScreen} 个，前台 ${sc.fgBeforeName}(${sc.fgBeforePid}) → ${sc.fgAfterName}(${sc.fgAfterPid})`,
+            sc.verdict || '',
+            '',
+            '用完记得 silent_desktop_stop。',
+          ].join('\n'),
+        }]
+      },
+    },
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return { title: '静默抓取 · 建会话桌面', detail: args.label || '' }
+    },
+    presentResult(_args, value) {
+      return { title: '会话桌面已就绪', detail: value?.desktop || '' }
+    },
+    async execute(args) {
+      const ready = desktopReady()
+      if (!ready.ok) throw new Error(ready.reason)
+      return startSession({ label: args.label || '' })
+    },
+  })
+
+  ctx.tools.register({
+    name: 'silent_desktop_run',
+    description:
+      'Start a program on a private desktop created by silent_desktop_start, and leave it running. '
+      + 'The program goes into the same job tree as everything else on that desktop, so '
+      + 'silent_desktop_stop collects all of it at once. '
+      + 'Read stillRunning before using the pid: false means the program died immediately — the '
+      + 'desktop or its holder is gone, so start a new session instead of retrying. '
+      + 'jobWarning, when not empty, means the process is up but is not tracked by the job; stop will '
+      + 'then have to find it by its window. '
+      + 'Capture what it draws with silent_desktop_look.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['desktop', 'exe'],
+      properties: {
+        desktop: {
+          type: 'string',
+          description: 'The desktop name silent_desktop_start returned.',
+        },
+        exe: {
+          type: 'string',
+          description: 'Full path to the executable to start.',
+        },
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Command-line arguments for the program.',
+        },
+        workDir: {
+          type: 'string',
+          description: 'Working directory. Defaults to the folder holding the executable.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'pid', 'desktop', 'stillRunning', 'selfCheck'],
+        properties: {
+          ok: { type: 'boolean' },
+          pid: { type: 'integer' },
+          desktop: { type: 'string' },
+          jobName: { type: 'string' },
+          commandLine: { type: 'string' },
+          jobWarning: { type: 'string' },
+          stillRunning: { type: 'boolean' },
+          addedWindows: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                hwnd: { type: 'integer' },
+                pid: { type: 'integer' },
+                proc: { type: 'string' },
+                title: { type: 'string' },
+              },
+            },
+          },
+          selfCheck: { type: 'object', additionalProperties: true },
+        },
+      },
+      render: (_a, v) => {
+        const value = v || {}
+        const sc = value.selfCheck || {}
+        const lines = [
+          `pid ${value.pid} 在私密桌面 ${value.desktop} 上，stillRunning=${value.stillRunning}`,
+          `用户桌面新增我方窗口 ${sc.addedOnScreen} 个，前台 ${sc.fgBeforeName}(${sc.fgBeforePid}) → ${sc.fgAfterName}(${sc.fgAfterPid})`,
+          sc.verdict || '',
+        ]
+        if (value.jobWarning) lines.push(`⚠ ${value.jobWarning}`)
+        if (!value.stillRunning) lines.push('⚠ 目标已退出：桌面或 holder 可能已经不在，重新 start 一个会话，别重试。')
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return { title: '静默抓取 · 会话桌面运行', detail: path.basename(String(args.exe || '')) }
+    },
+    presentResult(_args, value) {
+      return { title: `会话进程 pid ${value?.pid ?? ''}`, detail: value?.desktop || '' }
+    },
+    async execute(args) {
+      const ready = desktopReady()
+      if (!ready.ok) throw new Error(ready.reason)
+      return runOnDesktop({
+        desktop: args.desktop,
+        exe: args.exe,
+        args: Array.isArray(args.args) ? args.args : [],
+        workDir: args.workDir || '',
+      })
+    },
+  })
+
+  ctx.tools.register({
+    name: 'silent_desktop_stop',
+    description:
+      'Tear down a private desktop created by silent_desktop_start: kill the whole job tree, then any '
+      + 'window still left on that desktop, then the desktop itself. '
+      + 'Trust desktopGone, not the intent: the desktop is re-enumerated after the teardown, so false '
+      + 'means something is still holding it and it will show up in silent_desktop_list. '
+      + 'Safe to call on a desktop that is already gone.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['desktop'],
+      properties: {
+        desktop: {
+          type: 'string',
+          description: 'The desktop name to tear down.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'desktop', 'desktopGone'],
+        properties: {
+          ok: { type: 'boolean' },
+          desktop: { type: 'string' },
+          jobName: { type: 'string' },
+          jobTerminated: { type: 'boolean' },
+          jobProcessesKilled: { type: 'integer' },
+          extraPidsKilled: { type: 'integer' },
+          extraPids: { type: 'array', items: { type: 'integer' } },
+          desktopGone: { type: 'boolean' },
+          note: { type: 'string' },
+        },
+      },
+      render: (_a, v) => {
+        const value = v || {}
+        return [{
+          type: 'text',
+          text: [
+            `桌面 ${value.desktop} 已收：作业树杀 ${value.jobProcessesKilled} 个，按窗口补刀 ${value.extraPidsKilled} 个`,
+            `桌面消失 = ${value.desktopGone}`,
+            value.note || '',
+          ].join('\n'),
+        }]
+      },
+    },
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return { title: '静默抓取 · 收会话桌面', detail: args.desktop || '' }
+    },
+    presentResult(_args, value) {
+      return { title: value?.desktopGone ? '桌面已销毁' : '桌面仍在', detail: value?.desktop || '' }
+    },
+    async execute(args) {
+      const ready = desktopReady()
+      if (!ready.ok) throw new Error(ready.reason)
+      return stopSession({ desktop: args.desktop })
+    },
+  })
+
+  ctx.tools.register({
+    name: 'silent_desktop_list',
+    description:
+      'List the private desktop sessions that exist right now, with whether each one is actually '
+      + 'alive. '
+      + 'Use it when a session might have outlived its use, or before starting a new one: leftover '
+      + 'sessions hold a desktop and a holder process until stopped. '
+      + 'Read jobProcesses carefully: -1 means the job object itself is gone (a broken session), '
+      + 'which is not the same as 0, a live job with nothing in it.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'sessions', 'alive', 'desktops'],
+        properties: {
+          ok: { type: 'boolean' },
+          sessions: { type: 'integer' },
+          alive: { type: 'integer' },
+          root: { type: 'string' },
+          desktops: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                desktop: { type: 'string' },
+                label: { type: 'string' },
+                jobName: { type: 'string' },
+                holderPid: { type: 'integer' },
+                holderAlive: { type: 'boolean' },
+                desktopExists: { type: 'boolean' },
+                jobProcesses: { type: 'integer' },
+                createdUtc: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+      render: (_a, v) => {
+        const value = v || {}
+        if (!value.sessions) return [{ type: 'text', text: '没有会话桌面。' }]
+        const lines = [`${value.sessions} 个会话，${value.alive} 个还活着`]
+        for (const d of value.desktops || []) {
+          const procs = d.jobProcesses === -1 ? '作业已不存在（坏会话）' : `${d.jobProcesses} 个进程`
+          lines.push(`  ${d.label || '(无标签)'}  ${d.desktop}`)
+          lines.push(`    holder ${d.holderPid} alive=${d.holderAlive} desktopExists=${d.desktopExists} ${procs}`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    timeoutMs: 60000,
+    isConcurrencySafe: () => true,
+    presentCall() {
+      return { title: '静默抓取 · 会话列表' }
+    },
+    presentResult(_args, value) {
+      return { title: `${value?.sessions ?? 0} 个会话桌面`, detail: `${value?.alive ?? 0} 个活着` }
+    },
+    async execute() {
+      const ready = desktopReady()
+      if (!ready.ok) throw new Error(ready.reason)
+      return listSessions({})
     },
   })
 }

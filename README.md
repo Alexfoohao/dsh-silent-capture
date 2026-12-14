@@ -102,15 +102,114 @@ look: {"ok":true,"windowsOnDesktop":3,"candidates":1,"captured":1,
    960x630 的主窗被判成 `none matched`。改判面积 ≥100x100 且 class 不以 `UAC`
    开头、不含 `InputIndicator`/`Shell_TrayWnd`/`Progman`。
 
+## 第四块：一个活过多轮调用的桌面
+
+`silent_launch` 是「一次调用一张桌面」：目标与调用同生共死。看一眼单次运行画了什么
+够用，但做不了分几步的事——起一个服务、跑东西打它、看结果、整批收掉。那张桌面没有
+名字，按定义就再也寻址不到。
+
+`silent_desktop_start` / `_run` / `_stop` / `_list` 把它翻过来：桌面有名字，holder
+进程握着句柄，作业对象也有名字，于是后一次调用能把另一个程序塞进同一棵树里。
+
+```
+const s = await silent_desktop_start({ label: 'e2e' })
+const a = await silent_desktop_run({ desktop: s.desktop, exe: 'C:\\app\\server.exe' })
+const b = await silent_desktop_run({ desktop: s.desktop, exe: 'C:\\app\\probe.exe', args: ['--fast'] })
+const shot = await silent_desktop_look({ pid: b.pid, outDir: 'C:\\tmp\\shots' })
+await silent_desktop_stop({ desktop: s.desktop })      // 一棵树一起收
+```
+
+实测（本机，`bin/window-fixture.exe`，全部原始输出）：
+
+```
+① start "full-chain"
+{"ok":true,"desktop":"SCDesk_41632_639328175085409288",
+ "jobName":"SCJob_SCDesk_41632_639328175085409288","holderPid":41656,
+ "label":"full-chain","desktopReady":true,
+ "desktopsBefore":1,"desktopsAfter":2,"windowsBefore":32,"windowsAfter":32,
+ "addedOnScreen":0,"fgBeforeName":"chrome","fgAfterName":"chrome",
+ "stoleForeground":false,"verdict":"桌面已就绪，用户桌面新增我方窗口 0 个，前台未变（chrome）"}
+
+② run window-fixture.exe
+{"ok":true,"pid":39636,"jobWarning":"","stillRunning":true,"addedOnScreen":0,
+ "addedWindows":[],"stoleForeground":false,
+ "verdict":"目标在私密桌面 SCDesk_41632_… 上运行；用户桌面新增我方窗口 0 个，前台未变（chrome）"}
+
+③ list
+{"ok":true,"sessions":1,"alive":1,"desktops":[{"holderAlive":true,
+ "desktopExists":true,"jobProcesses":1,...}]}
+
+④ look 39636
+{"ok":true,"windowsOnDesktop":3,"candidates":1,"captured":1,
+ "images":[{"hwnd":8461690,"w":640,"h":420,"rectW":960,"rectH":630,"printFlag":2}]}
+
+⑤ stop
+{"ok":true,"jobTerminated":true,"jobProcessesKilled":1,"extraPidsKilled":0,
+ "desktopGone":true,"note":"桌面已销毁，没有残留"}
+
+⑥ list → {"ok":true,"sessions":0,"alive":0,"desktops":[]}
+⑦ pid 39636 还在=False；状态文件数=0；agent 进程数=0
+```
+
+抓图质量核对（`look-8461690.png` 12446 B）：174 色、非白 100%、四角墨量全 1.0、
+`judgeCanvasFill` 无异议——是真画面，不是白屏。
+
+会话之间互不影响，实测各塞进程后只收一个：
+
+```
+A: jobProcesses=2   B: jobProcesses=1
+stop A → {"jobProcessesKilled":2,"desktopGone":true}
+B 完好：jobProcesses=1  desktopExists=true  holderAlive=true
+```
+
+### 四个坑，都是实测踩出来的
+
+**一、`CreateJobObjectW` 漏 `CharSet.Unicode`。** 作业名按 ANSI 解释，每次
+`CreateJobObjectW` 都建出一个「新」作业、`OpenJobObjectW` 一个也打不开。症状是整条链
+静默失效：holder 建了作业、run 找不到它、`list` 里 `jobProcesses=-1`，**没有任何一步
+报错**。与 `OpenDesktopW` 漏 Unicode 完全同类——名字类 API 漏 Unicode 一律表现为
+「查不到」。
+
+**二、作业必须由 holder 亲手建并一直持有。** 让 run 去建、run 关掉自己那份句柄，
+kill-on-close 立刻杀掉整棵树。现象是 `stillRunning=false` 而 `jobWarning` 为空，看着
+像「目标自己跑完了」，其实是句柄在自己手里收的尸。所以顺序是：holder 先建好并攥着，
+run 只按名字打开现有的；打开失败就直说会话坏了，**不要顺手新建一个**——新建出来的
+没人持有，本函数返回前必然关句柄，等于当场杀掉刚 assign 进去的进程。
+
+**三、`JOB_OBJECT_ALL_ACCESS`（0x1F001F）过权。** 拿它去 `OpenJobObjectW`，
+`AssignProcessToJobObject` 返回 `err=5`（拒绝访问）——句柄拿到了，但没有真正能用的
+assign 权限。按用途分权才对：assign 要 `ASSIGN_PROCESS|SET_ATTRIBUTES|QUERY`，query
+只要 `QUERY`，kill 要 `TERMINATE|QUERY`。
+
+**四、状态文件必须先落盘再起 holder。** 反过来成必错：holder 一启动就看状态文件在
+不在，看到的是「已经不存在的会话」，当场退出，桌面跟着消失，而父进程返回的只是
+`desktopReady=false`，看不出真因。所以 `start` 先 `DeskStore.Save()`，再起 holder，
+再把 `HolderPid` 补写回去。
+
+### 判据写在哪个字段上
+
+- `stillRunning`：这次起的程序**现在还在不在**。`false` 意味着桌面或 holder 已经
+  没了，会话是坏的——重新 start，别重试。
+- `jobWarning`：非空说明进程起来了但没进作业，`stop` 只能靠窗口去找它。报出来，不吞。
+- `jobProcesses`：`-1` 表示**作业对象本身不存在**，与 `0`（活着但空）语义不同。混在
+  一起就会把死会话看成健康会话。
+- `desktopGone`：`stop` 之后**重新枚举**过桌面才得出的结论，不是「我让它消失所以它
+  消失了」。
+
+还有一个自检口径的坑：`addedOnScreen` **不能前后相减**。用户桌面上随时有别人的窗口
+自己开自己关（实测过输入法弹窗、微信切换），相减会把它们算到我们头上，第一版就因此
+报出 `addedOnScreen=1` 的假警报。正确做法是只数「新增的、且父链追到我们 pid」的窗口。
+
 ## 装哪个版本
 
-**新装用 0.2.5。** 0.1.0 是早期版本，缺三重叠证据（无窗口集 diff、无时间线）、
+**新装用 0.2.6。** 0.1.0 是早期版本，缺三重叠证据（无窗口集 diff、无时间线）、
 sidecar 会落窗口标题与本机绝对路径、原生助手也不含前台事件钩子。它留在索引里只为
 让已装 0.1.0 的用户能正常更新，不是给新用户装的。
 
 | 版本 | 装在什么时候 | 主要差别 |
 |---|---|---|
-| 0.2.5 | 现在新装 | 修 Qt 路线的前台归属误判：Qt 分支从不登记目标 pid，兜底锚点又用 `process.pid` 吸收整条宿主亲缘链，会把同一宿主里别的会话起的进程（例如另一个项目的常驻 Electron）算成我方，误报「抓图打扰了用户」。现在 `qt.ps1` 输出 `targetPid` 与 `ourPids`，Qt 分支登记进 `spawnPids`，兜底锚点只收直接子进程。三条回归断言都做过变异反向验证 |
+| 0.2.6 | 现在新装 | 新增 `silent_desktop_start` / `_run` / `_stop` / `_list`：一个活过多轮调用的私密桌面。桌面、holder、作业对象都有名字，后续调用能把程序塞进同一棵树，`stop` 一棵树一起收。修四个原生缺陷：`CreateJobObjectW` 漏 `CharSet.Unicode`（作业名按 ANSI 解释，整条链静默失效）、holder 未持作业句柄（`stillRunning` 恒为 false）、`JOB_OBJECT_ALL_ACCESS` 过权（assign 报 `err=5`）、状态文件晚于 holder 落盘（holder 起来就死）。`addedOnScreen` 改为只数父链追到我方的新增窗口，不再前后相减 |
+| 0.2.5 | 0.2.6 之前 | 修 Qt 路线的前台归属误判：Qt 分支从不登记目标 pid，兜底锚点又用 `process.pid` 吸收整条宿主亲缘链，会把同一宿主里别的会话起的进程（例如另一个项目的常驻 Electron）算成我方，误报「抓图打扰了用户」。现在 `qt.ps1` 输出 `targetPid` 与 `ourPids`，Qt 分支登记进 `spawnPids`，兜底锚点只收直接子进程。三条回归断言都做过变异反向验证 |
 | 0.2.4 | 0.2.5 之前 | `silent_launch` 的 `keepAlive` 默认留住目标，显式传 `false` 才到点收工；新增 `mydesktop` 子命令（进程查出自己被绑在哪张桌面）；修 `windows` 不带进程号时抛异常；原生助手 37,376 B |
 | 0.2.3 | 0.2.4 之前 | `silent_launch` 的 `keepAlive` 真能留住进程；补 already-running 守卫；`silent_screenshot_targets` 能按桌面名看私密桌面；Qt 抓图改走私密桌面（不再有可见时长） |
 | 0.2.2 | 0.2.3 之前 | 新增 `silent_launch`：GUI 程序跑在本次专属私密桌面上，窗口从不出现；修正脱敏范围 |
@@ -480,7 +579,17 @@ node tests/e2e.test.mjs qt <qt-app.exe> "<grab args>" <cwd>
 node tests/evidence.test.mjs        # 窗口 diff + 时间线 + sidecar
 node tests/web-interactive.test.mjs # 点击/输入/元素截图/仿真/懒加载
 node tests/verify-negative.test.mjs # 反向验证：故意抢前台，自检必须报出来
+
+# 工具层（走真实 index.js 的 apply()，不经 lib 层）
+node --test tests/tool.silent_launch.test.mjs
+node --test tests/tool.silent_desktop_look.test.mjs
+node --test tests/tool.silent_desktop_session.test.mjs
 ```
+
+工具层这三份不进 `test.mjs` 的六套，要单独跑——它们会起真进程。`_session`
+那份的判据是「收干净」而不是「调用成功」：`start` / `run` 都能返回 `ok:true` 而
+桌面和进程其实漏在系统里，所以断言落在 `desktopGone`、`jobProcesses` 归零，以及
+`%TEMP%\sc-desktops` 没有残留状态文件上。
 
 ### 反向验证分两段
 
@@ -509,6 +618,7 @@ lib/web.js                     无头 Chromium + 最小 CDP 客户端 + 交互�
 lib/electron.js                hidden 窗口 + capturePage 调度
 lib/qt.js                      Qt 路线调度（含 grabArgs 目录解析）
 lib/launch.js                  silent_launch：私密桌面启动 + keepAlive 持有者
+lib/desktop.js                 silent_desktop_look / _start / _run / _stop / _list
 lib/targets.js                 可抓目标清点（silent_screenshot_targets）
 lib/png-sample.js              样本图生成（不进包）
 scripts/electron-hook.cjs      注入 Electron 主进程的抓图 hook
@@ -516,8 +626,10 @@ scripts/qt.ps1                 Qt 抓图 + 三样还原（位置/注册表/前�
 scripts/fixture-server.mjs     渲染自证页（渐变/Canvas/SVG，不进包）
 scripts/interactive-fixture.mjs 交互验证页（按钮/输入/懒加载，不进包）
 scripts/verify-negative.mjs    反向验证，A/B 两段（不进包）
+tests/tool.silent_desktop_session.test.mjs  工具层：会话桌面全链收干净（不进包）
 native/SilentCapture.Agent.cs  原生助手入口与各子命令
 native/SilentCapture.Launch.cs 私密桌面启动 / job / keepAlive 持有者
+native/SilentCapture.Desktop.cs 具名桌面会话（start / run / stop / list）与 look 抓图
 native/WindowFixture.cs        反向验证用的最小可见窗口
 native/DesktopProbe.cs         私密桌面渲染探针（不进包）
 bin/silent-capture-agent.exe   编译产物（进包）

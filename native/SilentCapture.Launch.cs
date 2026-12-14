@@ -47,7 +47,7 @@ namespace SilentCapture
     /// wait for it while reporting, in the same breath, whether the user's
     /// desktop changed at all.
     /// </summary>
-    internal static class Launcher
+    internal static partial class Launcher
     {
         // ---- desktop -------------------------------------------------------
 
@@ -140,7 +140,12 @@ namespace SilentCapture
             bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si,
             out PROCESS_INFORMATION pi);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
+        // CharSet.Unicode 不可省：没有它，带名字的作业会按 ANSI 解释，名字里每个
+        // 宽字符被打成问号，于是每次 CreateJobObjectW 都建出一个「新」作业、
+        // OpenJobObjectW 一个也打不开。症状是一整条链静默失效：holder 建了作业、
+        // run 找不到它、list 里 jobProcesses=-1，却没有任何一步报错。
+        // 与 OpenDesktopW 那个坑同类——名字类 API 漏 Unicode 一律表现为「查不到」。
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateJobObjectW(IntPtr sa, string name);
 
         [DllImport("kernel32.dll", SetLastError = true)]
