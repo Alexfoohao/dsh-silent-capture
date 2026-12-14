@@ -50,6 +50,58 @@ silent_launch({ executablePath: 'C:\\app\\app.exe', args: ['--dev'], waitMs: 500
 
 注意：宿主在启动时加载插件，装了新版本要**重启 DSH** 才能看到新工具。
 
+## 第三块：`silent_desktop_look` 把画面拿回来
+
+藏起来只是手段。启动它的 Bot 得能看见结果，否则「藏好了」等于「白起了」——
+而 `silent_screenshot_targets` 帮不上忙：它枚举的是**用户桌面**，目标根本不在那里。
+
+`silent_desktop_look` 接着 `silent_launch` 的 pid 往下走：
+
+```
+const r = await silent_launch({ executablePath: 'C:\\app\\app.exe', waitMs: 1500 })
+const shot = await silent_desktop_look({ pid: r.pid, outDir: 'C:\\tmp\\shots' })
+```
+
+返回 PNG 路径、像素尺寸、字节数、sha256 前 16 位，以及目标落在哪张桌面。默认抓
+进程树里最大的那个窗口；`window` 指定某一扇，`all` 抓全部候选。
+
+实测（本机，`bin/window-fixture.exe`）：
+
+```
+launched pid = 44212   desktop = SCDesk_46600_1_639328161440165333
+windows 32 -> 32  added=0  stole=False
+look: {"ok":true,"windowsOnDesktop":3,"candidates":1,"captured":1,
+       "images":[{"hwnd":3022332,"w":640,"h":420,"rectW":960,"rectH":630,
+                  "printFlag":2,"file":"...\\look-3022332.png"}]}
+出图 look-3022332.png  12396 B
+```
+
+**尺寸为什么是 640x420 而窗口矩形是 960x630**：这台机器 150% 缩放。`PrintWindow`
+画的是逻辑像素，而 DPI-aware 进程拿到的是物理矩形，两者差一个缩放系数。画布按
+物理矩形给，内容就只占左上角、右下留白——实测过，图能出、`distinctColors` 正常、
+非白 40%+，看统计一切正常。所以量尺寸那一小段把线程切成 DPI-unaware，拿到的
+640x420 与 `PrintWindow` 实际画的完全一致。两个数字都报出来，好核对口径。
+
+### 这条路为什么不必进目标桌面
+
+早先的记录说「跨桌面抓不到图，抓图进程必须进目标桌面」。实测推翻：
+
+| 做法 | 结果 |
+|---|---|
+| 从 Default `OpenDesktopW(name)` 开私密桌面 | 成功 |
+| `EnumDesktopWindows` 枚举那扇窗 | 打出正确矩形 |
+| `PrintWindow(hwnd, hdc, 2)` | **出真图** 640x420、282 色、非白 100% |
+
+所以抓图方留在用户桌面即可，自己一个窗口都不开。三个坑记在这里，都实测过：
+
+1. **`OpenDesktopW` 声明漏 `CharSet.Unicode`** → 名字按 ANSI 读，返回 `err=2`，
+   看着像「桌面不存在」，实际是编码错。
+2. **桌面句柄必须活到抓图结束**。用完就 `CloseDesktop` 的话，`PrintWindow` 连
+   false 两次，读起来像「目标用的表面抓不到」——错在判断目标，实际错在我们。
+3. **不要查 `GWL_STYLE` 判可见性**。跨桌面读 style 返回 0，于是每扇窗都像不可见，
+   960x630 的主窗被判成 `none matched`。改判面积 ≥100x100 且 class 不以 `UAC`
+   开头、不含 `InputIndicator`/`Shell_TrayWnd`/`Progman`。
+
 ## 装哪个版本
 
 **新装用 0.2.5。** 0.1.0 是早期版本，缺三重叠证据（无窗口集 diff、无时间线）、

@@ -41,6 +41,7 @@ import { captureWeb, findBrowser } from './lib/web.js'
 import { captureElectron, findElectron, electronReady, runningInstances } from './lib/electron.js'
 import { captureQt, qtReady } from './lib/qt.js'
 import { launchHidden, launchReady, runningByName } from './lib/launch.js'
+import { lookAt, desktopReady } from './lib/desktop.js'
 import { pickTargets } from './lib/targets.js'
 
 export const name = 'silent-capture'
@@ -585,6 +586,10 @@ export function apply(ctx, config = {}) {
       + 'silent_screenshot_targets lists what is on screen and which route each window needs — use it '
       + 'when you cannot name the target precisely. silent_screenshot_capabilities says which routes work '
       + 'here.\n'
+      + 'silent_launch starts a program on a private desktop where the user cannot see it, and '
+      + 'silent_desktop_look captures what that program drew — right after launching it, this is how you '
+      + 'see the result. silent_screenshot_targets cannot do that: it enumerates the user\'s desktop and '
+      + 'the target is not there.\n'
       + 'Two limits worth knowing before you reach for the electron route: an app that is already running '
       + 'cannot be captured (a single-instance app answers a second launch by restoring its own window to '
       + 'the front, and the capture still comes back empty), so capture its pages over the web route or '
@@ -1491,6 +1496,135 @@ export function apply(ctx, config = {}) {
         stillRunning: Boolean(res.stillRunning),
         keepAlive: Boolean(res.keepAlive),
         verdict: res.verdict || '',
+      }
+    },
+  })
+
+  // 看「已经跑在私密桌面上的东西」现在长什么样。
+  //
+  // 这条工具补的是 silent_launch 的另一半：程序藏起来了，但启动它的 Agent 拿不回
+  // 任何画面 —— silent_screenshot_targets 枚举的是用户桌面，目标根本不在那里。
+  // 实测（2026-12-14）：从用户桌面 OpenDesktopW 打开私密桌面后，EnumDesktopWindows
+  // 给出正确矩形，PrintWindow(PW_RENDERFULLCONTENT) 抓出真实画面（640x420、282 色、
+  // 非白 100%、标题栏与文字齐全），抓图方一个窗口都不用开。
+  ctx.tools.register({
+    name: 'silent_desktop_look',
+    description:
+      'Capture what a process running on a private desktop is showing right now, without bringing '
+      + 'anything to the foreground. Use it right after silent_launch: the program is hidden, and this '
+      + 'is how you see what it drew. silent_screenshot_targets cannot do this — it enumerates the '
+      + "user's desktop and the target is not there. "
+      + 'Returns the PNG path, its pixel size, byte count and a SHA-256 prefix, plus which desktop the '
+      + 'target was found on. By default it captures the largest window of the process tree; pass '
+      + 'window to pick one, or all to get every candidate. '
+      + 'Note that the pixel size can legitimately be smaller than the window rectangle: the canvas is '
+      + 'in logical pixels because that is what Windows paints into it, so at 150% scaling a 960x630 '
+      + 'window yields a 640x420 image. Both numbers are reported.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['pid', 'outDir'],
+      properties: {
+        pid: {
+          type: 'integer',
+          description: 'The process to look at — normally the pid silent_launch returned.',
+        },
+        outDir: {
+          type: 'string',
+          description: 'Directory to write the PNG into. Created if missing.',
+        },
+        window: {
+          type: 'integer',
+          description: 'A specific window handle, when the process owns several. Omit for the largest.',
+        },
+        all: {
+          type: 'boolean',
+          description: 'Capture every candidate window instead of only the largest. Default false.',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'pid', 'desktop', 'captured', 'images'],
+        properties: {
+          ok: { type: 'boolean' },
+          pid: { type: 'integer' },
+          desktop: { type: 'string' },
+          inputDesktop: { type: 'string' },
+          windowsOnDesktop: { type: 'integer' },
+          candidates: { type: 'integer' },
+          captured: { type: 'integer' },
+          images: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                file: { type: 'string' },
+                width: { type: 'integer' },
+                height: { type: 'integer' },
+                bytes: { type: 'integer' },
+                sha256: { type: 'string' },
+                hwnd: { type: 'integer' },
+                pid: { type: 'integer' },
+                title: { type: 'string' },
+                class: { type: 'string' },
+                printFlag: { type: 'integer' },
+                rectWidth: { type: 'integer' },
+                rectHeight: { type: 'integer' },
+              },
+            },
+          },
+        },
+      },
+      render: (_a, v) => {
+        const value = v || {}
+        const lines = [`pid ${value.pid} 在私密桌面 ${value.desktop} 上，抓到 ${value.captured} 张`]
+        for (const im of value.images || []) {
+          lines.push(`  ${im.width}x${im.height}  ${im.bytes} B  sha256 ${im.sha256}…`)
+          lines.push(`  ${im.title || im.class || '(无标题)'}`)
+          lines.push(`  ${im.file}`)
+          if (im.rectWidth && im.rectWidth !== im.width) {
+            lines.push(`  窗口矩形 ${im.rectWidth}x${im.rectHeight}，画布取逻辑像素 ${im.width}x${im.height}（150% 缩放口径）`)
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    timeoutMs: 120000,
+    isConcurrencySafe: () => true,
+    presentCall(args) {
+      return { title: '静默抓取 · 私密桌面', detail: `pid ${args.pid}` }
+    },
+    presentResult(_args, value) {
+      const first = (value?.images || [])[0]
+      return {
+        title: first ? `私密桌面截图 ${first.width}x${first.height}` : '私密桌面截图',
+        detail: value?.desktop || '',
+      }
+    },
+    async execute(args) {
+      const ready = desktopReady()
+      if (!ready.ok) throw new Error(ready.reason)
+      const outDir = args.outDir || path.join(process.cwd(), '.shots')
+      mkdirSync(outDir, { recursive: true })
+      const res = await lookAt({
+        pid: args.pid,
+        outDir,
+        window: args.window,
+        all: Boolean(args.all),
+      })
+      return {
+        ok: true,
+        pid: res.pid,
+        desktop: res.desktop,
+        inputDesktop: res.inputDesktop,
+        windowsOnDesktop: res.windowsOnDesktop,
+        candidates: res.candidates,
+        captured: res.captured,
+        images: res.images,
       }
     },
   })

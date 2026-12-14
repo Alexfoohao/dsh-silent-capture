@@ -39,7 +39,9 @@ using RECT = SilentCapture.Native.RECT;
 
 namespace SilentCapture
 {
-    internal static class Native
+    // partial: the desktop-window capture side lives in SilentCapture.Look.cs so this
+    // file stays the foreground/probe helper it has always been.
+    internal static partial class Native
     {
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -773,7 +775,7 @@ namespace SilentCapture
         public override string ToString() { return sb.ToString() + "}"; }
     }
 
-    internal static class Program
+    internal static partial class Program
     {
         private static int Main(string[] rawArgs)
         {
@@ -795,7 +797,7 @@ namespace SilentCapture
 
             List<string> args = new List<string>();
             foreach (string a in rawArgs) if (a != "--json") args.Add(a);
-            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|desktop|move|top|watch|screens|monitor|launch> [args]"); return 2; }
+            if (args.Count == 0) { Console.Error.WriteLine("usage: agent <fg|chain|restore|windows|desktop|move|top|watch|screens|monitor|launch|look> [args]"); return 2; }
 
             string cmd = args[0].ToLowerInvariant();
             try
@@ -844,6 +846,12 @@ namespace SilentCapture
                                              int.Parse(args[2], CultureInfo.InvariantCulture),
                                              int.Parse(args[3], CultureInfo.InvariantCulture));
                     case "launch": return Launch(args);
+                    // Capture a window that is already running on a private desktop.
+                    // The caller stays on the user's desktop: measured on this machine,
+                    // OpenDesktopW + EnumDesktopWindows + PrintWindow(PW_RENDERFULLCONTENT)
+                    // returns a real frame (640x420, 282 distinct colours) without the
+                    // capture side ever visiting that desktop or showing a window.
+                    case "look": return Look(args);
                     // Internal: the detached handle holder that keeps a keepAlive launch
                     // alive. Handles arrive as inherited raw values, not paths.
                     case "hold": return Launcher.Hold(

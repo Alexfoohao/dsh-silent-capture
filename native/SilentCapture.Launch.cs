@@ -131,7 +131,7 @@ namespace SilentCapture
             StringBuilder buf, int len, out int needed);
 
         [DllImport("user32.dll", SetLastError = true)]
-        private static extern IntPtr GetProcessWindowStation();
+        internal static extern IntPtr GetProcessWindowStation();
 
         // ---- process + job -------------------------------------------------
 
